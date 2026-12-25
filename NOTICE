@@ -1,0 +1,14 @@
+Chorus-64
+
+The adaptive draft width (docker/feedback.py, docker/install.py) and the 64-stream
+configuration are the work of sero (https://x.com/0xSero).
+
+Built on, and not redistributing:
+
+- vLLM-Moet (https://github.com/kacper-daftcode/vLLM-Moet), Apache License 2.0,
+  Copyright 2026 the vLLM-Moet authors. The base image, the SM120 kernels and the
+  served runtime switches in serve.sh come from that project.
+- vLLM (https://github.com/vllm-project/vllm), Apache License 2.0, Copyright
+  contributors to the vLLM project. docker/install.py patches its scheduler in place.
+- DeepSeek-V4.1-Flash-1214. Model weights are not included; get them from their
+  publisher and follow their license.
