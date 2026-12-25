@@ -1,13 +1,16 @@
-![Chorus-64: 64 streams of DeepSeek-V4.1-Flash-1214 on four RTX PRO 6000 cards](assets/banner.svg)
+![Chorus-64: DeepSeek-V4.1-Flash-1214 on eight RTX PRO 6000 cards in one Supermicro AS-5126GS-TNRT, two servers of 64 streams behind one gateway](assets/banner.svg)
 
 # Chorus-64
 
-**64 people talking to DeepSeek-V4.1-Flash at once, on four RTX PRO 6000 cards.**
+**64 people talking to DeepSeek-V4.1-Flash at once on four RTX PRO 6000 cards. 128 on eight.**
 
 Chorus-64 is a serving recipe for DeepSeek-V4.1-Flash-1214 built on [vLLM-Moet](https://github.com/kacper-daftcode/vLLM-Moet).
 It runs 64 streams per server instead of 8, and decides at every step how far ahead the model should guess, based on how
 well its recent guesses did. In our benchmark that gave up to 4,044 tokens per second from four cards. Prompts can be up to
 1M tokens long.
+
+We run it on one Supermicro AS-5126GS-TNRT with eight cards: two servers of four cards each, and one gateway that gives them a
+single address.
 
 The adaptive draft width and the 64-stream tuning were created by **sero ([@0xSero](https://x.com/0xSero))**.
 
@@ -21,6 +24,9 @@ The adaptive draft width and the 64-stream tuning were created by **sero ([@0xSe
 
 Total tokens per second on four cards, one run per cell. The baseline is the configuration we ran before: vLLM-Moet `-r40`,
 8 streams, a fixed draft of 5 tokens. Above 8 requests it queues, so part of the gain comes from no longer waiting in line.
+
+**On all eight cards** the machine takes 128 streams. The two servers share neither cards nor CPU sockets, so we expect about twice
+these speeds in total, but we have not measured both under full load at the same time.
 
 ## The model
 
@@ -58,13 +64,15 @@ which is unchanged.
 
 ## Results from real use
 
-We ran two Chorus-64 servers on eight cards for almost nine days of everyday use, with many very long conversations.
+We ran both servers behind one gateway for almost nine days of everyday use, with many very long conversations.
 
 | | |
 |---|---:|
 | Answers | 52,853 |
 | Prompt tokens | 14.7 billion, 96 % of them from the prefix cache |
 | Generated tokens | 68.6 million |
+| Split between the two servers | 55 % and 45 % |
+| Requests sent back to the server that knew the conversation | 91 % |
 | Prompts with pictures | 18,802 |
 | Longest prompt | 888,244 tokens |
 | Engine errors, restarts, preempted requests | 0 |
@@ -107,7 +115,7 @@ more than 8 requests on one server at the same time. It shows stability and spee
 You need:
 
 - Four RTX PRO 6000 Blackwell cards (96 GB) that can reach each other over PCIe peer-to-peer.
-- About 240 GB of free host memory per server.
+- About 240 GB of free host memory for every four cards.
 - Docker with the NVIDIA container toolkit, and the DeepSeek-V4.1-Flash-1214 checkpoint (about 510 GB).
 
 Host setup is described in [vLLM-Moet's guide](https://github.com/kacper-daftcode/vLLM-Moet/blob/main/docs/dsv41-sm120.md).
@@ -139,18 +147,29 @@ curl http://127.0.0.1:8001/v1/chat/completions -H 'Content-Type: application/jso
 
 The server listens on this machine only and has no password. Put an authenticating proxy in front before you open it to anyone.
 
-**Eight cards?** Run two servers and keep each conversation on the same one, so that it finds its cache:
+### Eight cards: two servers, one gateway
+
+After that first start, stop the single server and start the whole machine with one command:
 
 ```bash
-NAME=chorus-a GPUS=0,1,2,3 NUMA=0 PORT=8001 ./serve.sh
-NAME=chorus-b GPUS=4,5,6,7 NUMA=1 PORT=8002 CACHE_DIR=/srv/cache/chorus-b ./serve.sh
+docker rm -f chorus-64
+./serve-8-cards.sh               # needs MODEL_DIR and CACHE_DIR as above; then use port 8000
 ```
+
+It starts one server on cards 0–3 and one on cards 4–7, each on its own CPU socket, waits for both and then runs
+[`gateway.py`](gateway.py). The gateway sends every message of a conversation to the server that already has it in its cache.
+Otherwise a 500K-token conversation would have to be read again from the start. A new conversation goes to the server with fewer
+requests running, and if one server stops, the other takes over new requests.
+
+This gateway is a small version written for this repository. Ours follows the same rule and adds user keys and limits. The
+real-use numbers above were measured with ours.
 
 **Measure it yourself** on an otherwise idle server: `python3 bench/streams.py --streams 16,32,64`
 
 ## How we measured
 
-- **Hardware:** RTX PRO 6000 Blackwell Server Edition at 600 W, driver 595.112.07, two AMD EPYC 9555. One server uses four cards.
+- **Hardware:** Supermicro AS-5126GS-TNRT with eight RTX PRO 6000 Blackwell Server Edition cards at 600 W (four per CPU socket),
+  driver 595.112.07, two AMD EPYC 9555, 768 GB of memory. All benchmark numbers are for one server of four cards.
 - **16, 32 and 64 streams (table and chart at the top):** `bench/streams.py`. Greedy, thinking off, up to 512 tokens, natural
   endings, one run per cell.
 - **1 to 8 streams:** a separate set of 16 prompts per task, median of three runs. It was also run at 16 streams and gave
@@ -170,7 +189,8 @@ All numbers are in [`results/`](results).
 | [`docker/feedback.py`](docker/feedback.py) | The adaptive draft width |
 | [`docker/install.py`](docker/install.py) | Hooks it into vLLM's scheduler; refuses any version other than the tested one |
 | [`docker/trap_on_timeout.py`](docker/trap_on_timeout.py) | Stops the server if a card hangs, instead of continuing with stale data. Now also in vLLM-Moet's main branch |
-| [`serve.sh`](serve.sh) | The full launch command |
+| [`serve.sh`](serve.sh) | Starts one server on four cards |
+| [`serve-8-cards.sh`](serve-8-cards.sh), [`gateway.py`](gateway.py) | Two servers behind one address |
 | [`bench/`](bench), [`results/`](results), [`tests/`](tests) | Benchmark, raw numbers, checks that need no GPU |
 
 ## Credits
@@ -180,7 +200,7 @@ All numbers are in [`results/`](results).
   base image. Most of the speed comes from there.
 - **[vLLM](https://github.com/vllm-project/vllm)** and **DeepSeek**, for the server and the model.
 
-This is an independent project. DeepSeek's name and logo belong to DeepSeek, and NVIDIA and RTX PRO are trademarks of NVIDIA; neither
-company is involved. The cards in the banner are our own drawing.
+This is an independent project. DeepSeek's name and logo belong to DeepSeek, and NVIDIA and RTX PRO are trademarks of NVIDIA, and
+Supermicro is a trademark of Super Micro Computer; none of them is involved. The cards in the banner are our own drawing.
 
 Licensed under [Apache 2.0](LICENSE).
