@@ -1,3 +1,5 @@
+![Chorus-64: 64 streams of DeepSeek-V4.1-Flash-1214 on four RTX PRO 6000 cards](assets/banner.svg)
+
 # Chorus-64
 
 **64 people talking to DeepSeek-V4.1-Flash at once, on four RTX PRO 6000 cards.**
@@ -19,6 +21,16 @@ The adaptive draft width and the 64-stream tuning were created by **sero ([@0xSe
 
 Total tokens per second on four cards, one run per cell. The baseline is the configuration we ran before: vLLM-Moet `-r40`,
 8 streams, a fixed draft of 5 tokens. Above 8 requests it queues, so part of the gain comes from no longer waiting in line.
+
+## The model
+
+[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) is DeepSeek's December release: open weights
+under the MIT license, pictures as input and a 1M-token context. In DeepSeek's own tests it solves more coding tasks than the
+October version, in less time:
+
+![DeepSeek's chart: share of tasks solved against time per task on DeepSWE v1.1 and Terminal-Bench 4.1, for the 1214 and 1017 releases](assets/deepseek-1214-pareto.png)
+
+*Chart from DeepSeek's model card, © DeepSeek, MIT license. Not measured by us.*
 
 ## How it works
 
@@ -167,5 +179,8 @@ All numbers are in [`results/`](results).
 - **[vLLM-Moet](https://github.com/kacper-daftcode/vLLM-Moet)** by kacper-daftcode: the engine, its RTX PRO 6000 kernels and the
   base image. Most of the speed comes from there.
 - **[vLLM](https://github.com/vllm-project/vllm)** and **DeepSeek**, for the server and the model.
+
+This is an independent project. DeepSeek's name and logo belong to DeepSeek, and NVIDIA and RTX PRO are trademarks of NVIDIA; neither
+company is involved. The cards in the banner are our own drawing.
 
 Licensed under [Apache 2.0](LICENSE).

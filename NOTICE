@@ -12,3 +12,32 @@ Built on, and not redistributing:
   contributors to the vLLM project. docker/install.py patches its scheduler in place.
 - DeepSeek-V4.1-Flash-1214. Model weights are not included; get them from their
   publisher and follow their license.
+
+Pictures:
+
+- assets/deepseek-1214-pareto.png is from the DeepSeek-V4.1-Flash-1214 model card,
+  Copyright (c) 2023 DeepSeek, MIT License (text below).
+- assets/deepseek-logo.svg is DeepSeek's logo, used to name the model. It is DeepSeek's
+  trademark and is not licensed under Apache 2.0.
+
+MIT License
+
+Copyright (c) 2023 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

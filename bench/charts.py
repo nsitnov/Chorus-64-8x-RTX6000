@@ -8,7 +8,7 @@ STYLE = """<style>
   svg { --bg:#ffffff; --ink:#191919; --soft:#666666; --grid:#e4e4e4; --s1:#257de0; --s2:#f47230 }
   @media (prefers-color-scheme: dark) { svg { --bg:#191919; --ink:#efefef; --soft:#9c9c9c; --grid:#383838; --s1:#338ced; --s2:#e76624 } }
   text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: var(--soft); font-size: 12px }
-  .t { fill: var(--ink); font-size: 16px; font-weight: 600 } .p { fill: var(--ink); font-size: 13px; font-weight: 600 } .v { fill: var(--ink) }
+  .t { fill: var(--ink); font-size: 16px; font-weight: 600 } .p { fill: var(--ink); font-size: 13px; font-weight: 600 } .v { fill: var(--ink); paint-order: stroke; stroke: var(--bg); stroke-width: 4px }
   .bg { fill: var(--bg) } .g { stroke: var(--grid) } .s1 { fill: var(--s1) } .s2 { fill: var(--s2) }
 </style>"""
 
@@ -29,8 +29,8 @@ def plot(x0, y0, w, h, top, step, groups):
         left = x0 + slot * (i + .5) - (len(bars) * bw + (len(bars) - 1) * gap) / 2
         for j, (v, cls, name) in enumerate(bars):
             bh, x = h * v / top, left + j * (bw + gap)
-            out.append(column(x, y0 + h - bh, bw, bh, cls, f"{name}, {label}: {v:,.0f} tok/s"))
-            out.append(f'<text class="v" x="{x + bw / 2:.1f}" y="{y0 + h - bh - 6:.1f}" text-anchor="middle">{v:,.0f}</text>')
+            out.append(column(x, y0 + h - bh, bw, bh, cls, f"{name}, {label}: {int(v + .5):,} tok/s"))
+            out.append(f'<text class="v" x="{x + bw / 2:.1f}" y="{y0 + h - bh - 6:.1f}" text-anchor="middle">{int(v + .5):,}</text>')
         out.append(f'<text x="{x0 + slot * (i + .5):.1f}" y="{y0 + h + 18}" text-anchor="middle">{label}</text>')
     return "".join(out)
 
