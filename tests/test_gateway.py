@@ -35,13 +35,16 @@ class Model(http.server.BaseHTTPRequestHandler):
             self.connection.shutdown(socket.SHUT_RDWR)
             self.close_connection = True
             return
-        self.reply(self.server.name.encode())
+        if self.server.broken:
+            return self.reply(b"broken", 500)
+        self.reply(self.server.name.encode(), more=body.get("short", 0))
 
-    def reply(self, data):
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(data)))
+    def reply(self, data, status=200, more=0):   # more: bytes that are promised and never sent
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data) + more))
         self.end_headers()
         self.wfile.write(data)
+        self.close_connection = self.close_connection or more > 0
 
 
 def start(cls, handler):
@@ -58,7 +61,7 @@ class Gateway(unittest.TestCase):
     def setUp(self):
         self.models = [start(http.server.ThreadingHTTPServer, Model) for _ in "ab"]
         for s, n in zip(self.models, "ab"):
-            s.name, s.seen = n, []
+            s.name, s.seen, s.broken = n, [], False
         self.router = G.Router([f"127.0.0.1:{s.server_port}" for s in self.models])
         self.gw = start(G.Server, type("H", (G.Handler,), {"router": self.router}))
         self.addCleanup(lambda: [(s.shutdown(), s.server_close()) for s in [self.gw, *self.models]])
@@ -99,6 +102,16 @@ class Gateway(unittest.TestCase):
     def test_a_cut_reply_looks_cut(self):
         with self.assertRaises(http.client.IncompleteRead):
             self.call(chat("q", die=True))
+        with self.assertRaises(http.client.IncompleteRead):
+            self.call(chat("q", short=100))
+        self.assertEqual(self.call(chat("q"))[0], 200)
+
+    def test_a_conversation_leaves_a_server_that_fails(self):
+        where = self.call(chat("q"))[1]
+        self.models["ab".index(where)].broken = True
+        got = [self.call(chat("q")) for _ in range(8)]
+        self.assertEqual(got[0], (500, "broken"))
+        self.assertEqual(set(got[2:]), {(200, "ba"["ab".index(where)])})   # its turn may come once more, then never again
 
     def test_refusals(self):
         self.assertEqual(self.call(None, "/metrics", method="GET")[0], 404)

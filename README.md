@@ -262,6 +262,7 @@ All numbers are in [`results/`](results).
 - **[vLLM-Moet](https://github.com/kacper-daftcode/vLLM-Moet)** by kacper-daftcode: the engine, its RTX PRO 6000 kernels and the
   base image. Most of the speed comes from there, and so does the compact copy in host memory.
 - **[vLLM](https://github.com/vllm-project/vllm)** and **DeepSeek**, for the server and the model.
+- **[vicitooo](https://github.com/vicitooo)** found two faults in the gateway and one in `serve-8-cards.sh` (pull request 1).
 
 This is an independent project. DeepSeek's name and logo belong to DeepSeek, and NVIDIA and RTX PRO are trademarks of NVIDIA, and
 Supermicro is a trademark of Super Micro Computer; none of them is involved. The cards in the banner are our own drawing.

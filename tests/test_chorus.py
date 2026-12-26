@@ -84,6 +84,19 @@ class Files(unittest.TestCase):
         for bad in ("64G", "-1", "6.4"):
             self.assertNotEqual(self.serve(KV_RAM=bad)[0], 0)
 
+    def test_eight_cards_dry_run_starts_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "config.json").write_text("{}")
+            for tool in ("docker", "curl"):   # stand-ins: a dry run may call neither
+                Path(d, tool).write_text(f"#!/bin/sh\necho {tool} >> {d}/called\nexit 1\n")
+                Path(d, tool).chmod(0o755)
+            env = {"PATH": f"{d}:{os.environ['PATH']}", "MODEL_DIR": d, "CACHE_DIR": d, "DRYRUN": "1"}
+            r = subprocess.run(["bash", str(ROOT / "serve-8-cards.sh")], env=env, capture_output=True, text=True, timeout=30)
+            a, b, gateway = r.stdout.splitlines()
+            self.assertEqual((r.returncode, Path(d, "called").exists()), (0, False))
+        self.assertTrue("chorus-a" in a and ":8001:" in a and "chorus-b" in b and ":8002:" in b)
+        self.assertTrue(gateway.startswith("python3 gateway.py --backends 127.0.0.1:8001,127.0.0.1:8002"))
+
     def test_trap(self):
         loop = "if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }\n"
         out = T.patch(loop * 7)

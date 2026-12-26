@@ -54,6 +54,12 @@ class Router:
                 while len(self.known) > REMEMBER:
                     self.known.popitem(last=False)
 
+    def forget(self, talk, backend):
+        """The server failed this conversation: its next message is placed like a new one."""
+        with self.lock:
+            if self.known.get(talk, (None, 0))[0] is backend:
+                del self.known[talk]
+
     def count(self, backend, n):
         with self.lock:
             backend.running += n
@@ -150,7 +156,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     conn.request(self.command, self.path, body or None, headers)
                     r = conn.getresponse()
                 except (OSError, http.client.HTTPException):
+                    self.router.forget(talk, b)
                     return self.fail(502, "the model server ended the connection")
+                if r.status >= 500:
+                    self.router.forget(talk, b)
                 return self.relay(r)
             finally:
                 self.router.count(b, -1)
@@ -168,7 +177,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             while data := r.read1(65536):
                 self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
                 self.wfile.flush()
-            self.wfile.write(b"0\r\n\r\n")
+            if not r.length:   # what is left of a promised Content-Length: a cut reply must not get a proper end
+                self.wfile.write(b"0\r\n\r\n")
         except (OSError, http.client.HTTPException):
             pass   # either side went away: closing both ends the generation, and the client sees an unfinished reply
 
