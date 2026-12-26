@@ -56,6 +56,126 @@ class Return(unittest.TestCase):
         self.assertEqual(K.document("a", 1000, "1"), K.document("a", 1000, "1"))
         self.assertNotEqual(K.document("a", 1000, "1")[1], K.document("a", 1000, "2")[1])
 
+    def test_ask_rejects_bad_urls_and_broken_sse(self):
+        for bad_url in ("/", "http://127.0.0.1:8001#", "http://a..b.invalid:8001"):
+            with self.assertRaises(ValueError, msg=bad_url):
+                K.ask(bad_url, "deepseek", "hi", 16)
+
+        class BrokenSSE(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *a):
+                pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                m = self.server.mode
+                ok_events = (
+                    b'data: {"choices": [{"delta": {"content": "ok"}}]}\n\n'
+                    b'data: {"choices": [], "usage": {"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 0}}}\n\n'
+                )
+                if m == "no_done":
+                    body = ok_events
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif m == "short_cl":
+                    body = ok_events + b"data: [DONE]\n\n"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body) + 50))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif m == "zero_only_chunk":
+                    body = ok_events + b"data: [DONE]\n\n"
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"%x\r\n%s\r\n0" % (len(body), body))
+                elif m == "conflicting_cl":
+                    body = ok_events + b"data: [DONE]\n\n"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Content-Length", str(len(body) + 1))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif m == "empty_ext":
+                    body = ok_events + b"data: [DONE]\n\n"
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"%x;\r\n%s\r\n0\r\n\r\n" % (len(body), body))
+                elif m == "bad_trailer":
+                    body = ok_events + b"data: [DONE]\n\n"
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"%x\r\n%s\r\n0\r\nbad-trailer\r\n\r\n" % (len(body), body))
+                elif m == "missing_cache_details":
+                    body = (
+                        b'data: {"choices": [{"delta": {"content": "ok"}}]}\n\n'
+                        b'data: {"choices": [], "usage": {"prompt_tokens": 10}}\n\n'
+                        b"data: [DONE]\n\n"
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif m == "error":
+                    body = b'data: {"error": {"message": "kv failure"}}\n\n' + ok_events + b"data: [DONE]\n\n"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif m == "finish_error":
+                    body = (
+                        b'data: {"choices": [{"delta": {"content": "ok"}, "finish_reason": "error"}]}\n\n'
+                        b'data: {"choices": [], "usage": {"prompt_tokens": 10}}\n\n'
+                        b"data: [DONE]\n\n"
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif m == "no_content":
+                    body = (
+                        b'data: {"choices": [{"delta": {}}]}\n\n'
+                        b'data: {"choices": [], "usage": {"prompt_tokens": 10}}\n\n'
+                        b"data: [DONE]\n\n"
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                self.wfile.flush()
+                self.close_connection = True
+
+        for mode, exc_cls, needle in (
+            ("no_done", RuntimeError, "before [DONE]"),
+            ("short_cl", RuntimeError, "truncated HTTP response"),
+            ("conflicting_cl", K._S.http.client.BadStatusLine, "invalid Content-Length"),
+            ("zero_only_chunk", K._S.http.client.IncompleteRead, ""),
+            ("empty_ext", K._S.http.client.IncompleteRead, ""),
+            ("bad_trailer", K._S.http.client.IncompleteRead, ""),
+            ("error", RuntimeError, "kv failure"),
+            ("finish_error", RuntimeError, "finish_reason='error'"),
+            ("no_content", RuntimeError, "no content"),
+        ):
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BrokenSSE)
+            srv.mode = mode
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(lambda s=srv: (s.shutdown(), s.server_close()))
+            with self.assertRaises(exc_cls, msg=mode) as ctx:
+                K.ask(f"http://127.0.0.1:{srv.server_port}", "deepseek", "hi", 16)
+            if needle:
+                self.assertIn(needle, str(ctx.exception), mode)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BrokenSSE)
+        srv.mode = "missing_cache_details"
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(lambda s=srv: (s.shutdown(), s.server_close()))
+        row, ans = K.ask(f"http://127.0.0.1:{srv.server_port}", "deepseek", "hi", 16)
+        self.assertIsNone(row["cached_tokens"])
+        self.assertEqual(ans, "ok")
+
 
 if __name__ == "__main__":
     unittest.main()
