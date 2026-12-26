@@ -1,14 +1,23 @@
 """python3 -m unittest discover tests   (no GPU, no network, no vLLM)"""
+import http.server
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "docker"))
+sys.path.insert(0, str(ROOT / "bench"))
 import feedback as F  # noqa: E402
+import install as I  # noqa: E402
+import streams as S  # noqa: E402
 import trap_on_timeout as T  # noqa: E402
 
 
@@ -66,6 +75,417 @@ class Files(unittest.TestCase):
         self.assertEqual((out.count("__trap();"), out.count("break;")), (7, 0))
         with self.assertRaises(SystemExit):
             T.patch(loop * 6)
+
+    def test_install_patch_and_guard_survive_python_O(self):
+        sample = (
+            "class Scheduler(SchedulerInterface):\n"
+            "    def __init__(self):\n"
+            "        self.dynamic_sd_lookup: list[int] | None = None\n"
+            "    def step(self):\n"
+            "        if True:\n"
+            "            num_spec_tokens_to_schedule = self.dynamic_sd_lookup[\n"
+            "                len(num_scheduled_tokens)\n"
+            "            ]\n"
+            "            if True:\n"
+            "                num_rejected = num_draft_tokens - num_accepted\n"
+        )
+        patched = I.patch(sample)
+        compile(patched, "<scheduler>", "exec")
+        self.assertIn("DSpark acceptance feedback active", patched)
+        self.assertIn("_feedback.width(", patched)
+        self.assertIn("_feedback.observe(", patched)
+        with self.assertRaises(SystemExit):
+            I.patch(sample.replace("num_rejected = num_draft_tokens - num_accepted", "pass"))
+        with tempfile.TemporaryDirectory() as td:
+            bogus = Path(td) / "scheduler.py"
+            bogus.write_text(sample)
+            p = subprocess.run(
+                [sys.executable, "-O", "-c",
+                 f"import sys; sys.path.insert(0, {str(ROOT / 'docker')!r}); import install; from pathlib import Path; install.install(Path({str(bogus)!r}))"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("unexpected scheduler.py sha256", p.stderr)
+
+    def test_serve_gpu_validation_and_eight_card_scripts(self):
+        if os.name == "nt":
+            bash = next(
+                (p for p in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe") if Path(p).is_file()),
+                None,
+            )
+        else:
+            bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            model = td_p / "model"
+            cache = td_p / "cache"
+            model.mkdir()
+            (model / "config.json").write_text("{}")
+            base_env = {**os.environ, "MODEL_DIR": model.as_posix(), "CACHE_DIR": cache.as_posix(), "DRYRUN": "1"}
+            base_env.pop("NUMA", None)
+
+            for good in ("0,1,2,3", "GPU-a,GPU-b,GPU-c,GPU-d"):
+                p = subprocess.run([bash, "./serve.sh"], cwd=ROOT, env={**base_env, "GPUS": good}, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, f"{good}: {p.stderr}")
+                self.assertIn("docker run", p.stdout)
+                self.assertNotIn("--numa-bind", p.stdout)
+
+            p_numa = subprocess.run([bash, "./serve.sh"], cwd=ROOT, env={**base_env, "GPUS": "0,1,2,3", "NUMA": "0"}, capture_output=True, text=True)
+            self.assertEqual(p_numa.returncode, 0, p_numa.stderr)
+            self.assertIn("--numa-bind", p_numa.stdout)
+
+            for bad in ("0,0,0,0", "0,1,2,3,", ",0,1,2", "0,1,,2", "0,1,2", "0, 1,2,3"):
+                p = subprocess.run([bash, "./serve.sh"], cwd=ROOT, env={**base_env, "GPUS": bad}, capture_output=True, text=True)
+                self.assertNotEqual(p.returncode, 0, f"expected failure for GPUS={bad!r}")
+
+            p = subprocess.run([bash, "./serve-8-cards.sh"], cwd=ROOT, env=base_env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("chorus-a", p.stdout)
+            self.assertIn("chorus-b", p.stdout)
+            self.assertIn("gateway.py", p.stdout)
+
+            # Stubbed launcher tests for WAIT_TIMEOUT_S validation, strict deadline, non-200 health, and second-start cleanup.
+            stub_dir = td_p / "stub"
+            bin_dir = td_p / "bin"
+            stub_dir.mkdir()
+            bin_dir.mkdir()
+            shutil.copy2(ROOT / "serve-8-cards.sh", stub_dir / "serve-8-cards.sh")
+            log_file = td_p / "calls.log"
+
+            (stub_dir / "serve.sh").write_text(
+                "#!/usr/bin/env bash\n"
+                "echo \"serve:$NAME\" >> \"$STUB_LOG\"\n"
+                "[ \"${FAIL_B:-0}\" = 1 ] && [ \"$NAME\" = chorus-b ] && exit 1\n"
+                "exit 0\n"
+            )
+            (bin_dir / "docker").write_text(
+                "#!/usr/bin/env bash\n"
+                "echo \"docker:$*\" >> \"$STUB_LOG\"\n"
+                "[ \"$1\" = inspect ] && echo true\n"
+                "exit 0\n"
+            )
+            (bin_dir / "curl").write_text(
+                "#!/usr/bin/env bash\n"
+                "printf '%s' \"${STUB_HTTP_CODE:-503}\"\n"
+                "exit \"${STUB_CURL_RC:-0}\"\n"
+            )
+            for script in (stub_dir / "serve.sh", bin_dir / "docker", bin_dir / "curl"):
+                script.chmod(0o755)
+
+            path_sep = ";" if os.name == "nt" else ":"
+            stub_env = {
+                **os.environ,
+                "PATH": f"{bin_dir}{path_sep}{os.environ.get('PATH', '')}",
+                "STUB_LOG": log_file.as_posix(),
+            }
+            stub_env.pop("DRYRUN", None)
+
+            # Invalid WAIT_TIMEOUT_S rejected before launching either container.
+            for bad_t in ("0", "-5", "abc"):
+                log_file.write_text("")
+                pr = subprocess.run([bash, "./serve-8-cards.sh"], cwd=stub_dir, env={**stub_env, "WAIT_TIMEOUT_S": bad_t}, capture_output=True, text=True)
+                self.assertNotEqual(pr.returncode, 0, bad_t)
+                self.assertEqual(log_file.read_text(), "")
+
+            # Failed chorus-b cleans up chorus-a.
+            log_file.write_text("")
+            pr = subprocess.run([bash, "./serve-8-cards.sh"], cwd=stub_dir, env={**stub_env, "FAIL_B": "1"}, capture_output=True, text=True)
+            self.assertNotEqual(pr.returncode, 0)
+            self.assertIn("docker:rm -f chorus-a", log_file.read_text())
+
+            # WAIT_TIMEOUT_S=2 enforces deadline strictly (302 not accepted, HTTP 200 with curl timeout rc=28 not accepted).
+            import time as _time
+            for label, extra in (
+                ("http_302", {"STUB_HTTP_CODE": "302", "STUB_CURL_RC": "0"}),
+                ("curl_28_with_200", {"STUB_HTTP_CODE": "200", "STUB_CURL_RC": "28"}),
+            ):
+                t0 = _time.monotonic()
+                pr = subprocess.run(
+                    [bash, "./serve-8-cards.sh"], cwd=stub_dir,
+                    env={**stub_env, "WAIT_TIMEOUT_S": "2", **extra},
+                    capture_output=True, text=True,
+                )
+                elapsed = _time.monotonic() - t0
+                self.assertNotEqual(pr.returncode, 0, label)
+                self.assertIn("not ready after 2s", pr.stderr, label)
+                self.assertLess(elapsed, 4.5, label)
+
+
+class _MockSSE(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append(body)
+        mode = self.server.mode
+        if mode == "error":
+            payload = (
+                b'data: {"error": {"message": "engine failure"}}\n\n'
+                b"data: [DONE]\n\n"
+            )
+            self._send_cl(payload)
+            return
+        if mode == "bom_error":
+            payload = (
+                b'\xef\xbb\xbfdata: {"error": {"message": "bom failure"}}\n\n'
+                b'data: {"choices": [{"delta": {"content": "hi"}}]}\n\n'
+                b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\n'
+                b'data: {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}\n\n'
+                b"data: [DONE]\n\n"
+            )
+            self._send_cl(payload)
+            return
+        if mode == "cr_error":
+            payload = (
+                b'data: {"error": {"message": "cr failure"}}\r\r'
+                b'data: {"choices": [{"delta": {"content": "hi"}}]}\r\r'
+                b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\r\r'
+                b'data: {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}\r\r'
+                b"data: [DONE]\r\r"
+            )
+            self._send_cl(payload)
+            return
+        if mode == "cr_delayed":
+            import time as _time
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            p1 = b'data: {"choices": [{"delta": {"content": "hi"}}]}\r\r'
+            p2 = (
+                b'data: {"choices": [{"delta": {"content": " there"}, "finish_reason": "stop"}]}\r\r'
+                b'data: {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}\r\r'
+                b"data: [DONE]\r\r"
+            )
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(p1), p1))
+            self.wfile.flush()
+            _time.sleep(0.25)
+            self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(p2), p2))
+            self.wfile.flush()
+            self.close_connection = True
+            return
+        if mode == "split_crlf":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            # Multiline JSON SSE event split directly between CR and LF: fails JSON parsing if LF is not suppressed.
+            parts = (
+                b'data: {"choices": [\r',
+                b'\ndata: {"delta": {"content": "hi"}, "finish_reason": "stop"}]}\r\n\r\n',
+                b'data: {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}\r',
+                b'\n\r\ndata: [DONE]\r',
+                b'\n\r\n',
+            )
+            for part in parts:
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+                self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            self.close_connection = True
+            return
+        if mode == "finish_error":
+            payload = (
+                b'data: {"choices": [{"delta": {"content": "hi"}}]}\n\n'
+                b'data: {"choices": [{"delta": {}, "finish_reason": "error"}]}\n\n'
+                b'data: {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}\n\n'
+                b"data: [DONE]\n\n"
+            )
+            self._send_cl(payload)
+            return
+        if mode == "no_content":
+            payload = (
+                b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\n'
+                b'data: {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 1}}\n\n'
+                b"data: [DONE]\n\n"
+            )
+            self._send_cl(payload)
+            return
+        delta_key = "reasoning_content" if mode == "reasoning_only" else "content"
+        events = (
+            f'data: {{"choices": [{{"delta": {{"{delta_key}": "hi"}}}}]}}\n\n'.encode()
+            + b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\n'
+            + b'data: {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 10, '
+              b'"prompt_tokens_details": {"cached_tokens": 75}}}\n\n'
+        )
+        if mode == "no_done":
+            self._send_cl(events)
+        elif mode == "unterminated_event":
+            self._send_cl(events + b"data: [DONE]\n")   # missing terminating blank line
+        elif mode == "bom_ok":
+            self._send_cl(b"\xef\xbb\xbf" + events + b"data: [DONE]\n\n")
+        elif mode == "short_cl":
+            payload = events + b"data: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload) + 50))
+            self.end_headers()
+            self.wfile.write(payload)
+            self.wfile.flush()
+            self.close_connection = True
+        elif mode in ("cut_chunked_after_done", "zero_only_chunk", "bad_sep_chunk", "plus_zero_chunk", "hex_prefix_zero_chunk"):
+            payload = events + b"data: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            sep = b"XX" if mode == "bad_sep_chunk" else b"\r\n"
+            tail = {
+                "cut_chunked_after_done": b"",
+                "zero_only_chunk": b"0",
+                "bad_sep_chunk": b"0\r\n\r\n",
+                "plus_zero_chunk": b"+0\r\n\r\n",
+                "hex_prefix_zero_chunk": b"0x0\r\n\r\n",
+            }[mode]
+            self.wfile.write(b"%x\r\n%s%s%s" % (len(payload), payload, sep, tail))
+            self.wfile.flush()
+            self.close_connection = True
+        else:
+            self._send_cl(events + b"data: [DONE]\n\n")
+
+    def _send_cl(self, payload):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(payload)
+        self.wfile.flush()
+        self.close_connection = True
+
+
+class BenchStreams(unittest.TestCase):
+    def _start(self, mode="ok"):
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockSSE)
+        srv.mode, srv.requests = mode, []
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        return srv, f"http://127.0.0.1:{srv.server_port}"
+
+    def test_rejects_incomplete_truncated_errored_and_empty_sse(self):
+        cases = (
+            ("no_done", "before [DONE]", False),
+            ("unterminated_event", "unterminated SSE event", False),
+            ("short_cl", "truncated HTTP response", False),
+            ("cut_chunked_after_done", "IncompleteRead", False),
+            ("zero_only_chunk", "IncompleteRead", False),
+            ("bad_sep_chunk", "IncompleteRead", False),
+            ("plus_zero_chunk", "IncompleteRead", False),
+            ("hex_prefix_zero_chunk", "IncompleteRead", False),
+            ("error", "2 of 2 streams failed, first: RuntimeError(\"stream error: {'message': 'engine failure'}\")", True),
+            ("bom_error", "2 of 2 streams failed, first: RuntimeError(\"stream error: {'message': 'bom failure'}\")", True),
+            ("cr_error", "2 of 2 streams failed, first: RuntimeError(\"stream error: {'message': 'cr failure'}\")", True),
+            ("finish_error", "2 of 2 streams failed, first: RuntimeError(\"stream finished with finish_reason='error'\")", True),
+            ("no_content", "no output tokens", False),
+        )
+        for mode, expected, exact in cases:
+            _, url = self._start(mode)
+            with self.assertRaises(SystemExit, msg=mode) as ctx:
+                S.run(url, "deepseek", "code", 2, 16)
+            if exact:
+                self.assertEqual(str(ctx.exception), expected, mode)
+            else:
+                self.assertIn(expected, str(ctx.exception), mode)
+
+    def test_cr_only_timing_and_split_crlf(self):
+        _, url = self._start("cr_delayed")
+        res = S.run(url, "deepseek", "code", 1, 16)
+        self.assertLess(res["stream_tok_s"], 20.0)
+        _, url2 = self._start("split_crlf")
+        res2 = S.run(url2, "deepseek", "code", 2, 16)
+        self.assertEqual(res2["finish_reasons"], {"stop": 2})
+
+    def test_rejects_truncated_sse_through_gateway_and_balances_mixed(self):
+        sys.path.insert(0, str(ROOT))
+        import gateway as G  # noqa: E402
+        for mode, expected, exact in (
+            ("short_cl", "IncompleteRead", False),
+            ("cut_chunked_after_done", "IncompleteRead", False),
+            ("zero_only_chunk", "IncompleteRead", False),
+            ("bad_sep_chunk", "IncompleteRead", False),
+            ("plus_zero_chunk", "IncompleteRead", False),
+            ("hex_prefix_zero_chunk", "IncompleteRead", False),
+            ("bom_error", "2 of 2 streams failed, first: RuntimeError(\"stream error: {'message': 'bom failure'}\")", True),
+            ("cr_error", "2 of 2 streams failed, first: RuntimeError(\"stream error: {'message': 'cr failure'}\")", True),
+        ):
+            srv, _ = self._start(mode)
+            router = G.Router([f"127.0.0.1:{srv.server_port}"])
+            gw = G.Server(("127.0.0.1", 0), type("H", (G.Handler,), {"router": router}))
+            threading.Thread(target=gw.serve_forever, daemon=True).start()
+            self.addCleanup(lambda g=gw: (g.shutdown(), g.server_close()))
+            with self.assertRaises(SystemExit, msg=f"gateway:{mode}") as ctx:
+                S.run(f"http://127.0.0.1:{gw.server_port}", "deepseek", "code", 2, 16)
+            if exact:
+                self.assertEqual(str(ctx.exception), expected, f"gateway:{mode}")
+            else:
+                self.assertIn(expected, str(ctx.exception), f"gateway:{mode}")
+
+        s1, _ = self._start("ok")
+        s2, _ = self._start("ok")
+        router = G.Router([f"127.0.0.1:{s1.server_port}", f"127.0.0.1:{s2.server_port}"])
+        gw = G.Server(("127.0.0.1", 0), type("H", (G.Handler,), {"router": router}))
+        threading.Thread(target=gw.serve_forever, daemon=True).start()
+        self.addCleanup(lambda g=gw: (g.shutdown(), g.server_close()))
+        res = S.run(f"http://127.0.0.1:{gw.server_port}", "deepseek", "mixed", 8, 16, unique_prefix=True)
+        self.assertEqual(res["streams"], 8)
+        self.assertEqual(len(s1.requests) + len(s2.requests), 8)
+
+    def test_valid_run_reports_tails_finish_reasons_and_cache_pct(self):
+        for mode in ("ok", "bom_ok"):
+            _, url = self._start(mode)
+            res = S.run(url, "deepseek", "code", 4, 16)
+            for key in ("streams", "task", "total_tok_s", "stream_tok_s", "stream_p10_tok_s",
+                        "stream_p90_tok_s", "first_token_s", "first_token_p90_s", "finish_reasons"):
+                self.assertIn(key, res)
+            self.assertEqual(res["finish_reasons"], {"stop": 4})
+            self.assertEqual(res["cached_prompt_pct"], 75.0)
+
+    def test_mixed_multi_url_sampled_thinking_and_unique_prefix(self):
+        s1, u1 = self._start("reasoning_only")
+        s2, u2 = self._start("reasoning_only")
+        res = S.run(u1, "deepseek", "mixed", 4, 16, urls=[u1, u2], sampled=2, thinking=True, unique_prefix=True)
+        self.assertEqual(res["streams"], 4)
+        self.assertEqual(res["task"], "mixed")
+        self.assertEqual(res["per_url"], {u1: 2, u2: 2})
+        all_prefixes = []
+        for s in (s1, s2):
+            self.assertEqual(len(s.requests), 2)
+            prompts = [r["messages"][0]["content"] for r in s.requests]
+            self.assertTrue(any("LRU cache" in p for p in prompts))
+            self.assertTrue(any("bicycle" in p for p in prompts))
+            self.assertTrue(all(p.startswith("[run ") for p in prompts))
+            all_prefixes.extend(p.split("] ", 1)[0] for p in prompts)
+            self.assertTrue(all(r["chat_template_kwargs"]["enable_thinking"] is True for r in s.requests))
+            self.assertEqual(sorted(r["temperature"] for r in s.requests), [0.0, 0.6])
+        self.assertEqual(len(set(all_prefixes)), 4)
+
+    def test_cli_validation_rejects_bad_inputs(self):
+        for bad in (
+            ["--url", "/"],
+            ["--url", "http://127.0.0.1:8001#"],
+            ["--url", "http://127.0.0.1:8001?"],
+            ["--url", "http://127.0.0.1:8001/a b"],
+            ["--url", "http://a..b.invalid:8001"],
+            ["--urls", " , "],
+            ["--urls", "http://127.0.0.1:8001,/"],
+            ["--tasks", " , "],
+            ["--tasks", "bogus"],
+            ["--streams", "0"],
+            ["--streams", "-2"],
+            ["--max-tokens", "0"],
+            ["--repeats", "0"],
+            ["--temperature", "-1"],
+            ["--temperature", "nan"],
+            ["--temperature", "inf"],
+            ["--sampled", "-1"],
+        ):
+            with self.assertRaises(SystemExit, msg=repr(bad)):
+                S.parse_args(bad)
 
 
 if __name__ == "__main__":

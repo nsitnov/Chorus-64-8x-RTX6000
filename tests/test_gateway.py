@@ -20,12 +20,27 @@ class Model(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == "/health":
+            st = getattr(self.server, "health_status", 200)
+            if getattr(self.server, "stall_health_body", False):
+                self.send_response(st)
+                self.send_header("Content-Length", "100")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                time.sleep(2)
+                return
+            return self.reply(b"ok", st)
         self.reply(b"ok")
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.seen.append(self.headers.get("Authorization"))
         time.sleep(body.get("wait", 0))
+        if body.get("drop"):
+            self.connection.shutdown(socket.SHUT_RDWR)
+            self.close_connection = True
+            return
         if body.get("die"):
             self.send_response(200)
             self.send_header("Transfer-Encoding", "chunked")
@@ -35,10 +50,45 @@ class Model(http.server.BaseHTTPRequestHandler):
             self.connection.shutdown(socket.SHUT_RDWR)
             self.close_connection = True
             return
-        self.reply(self.server.name.encode())
+        if "raw_chunked" in body:
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(body["raw_chunked"].encode("latin-1"))
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_RDWR)
+            self.close_connection = True
+            return
+        if body.get("cut_cl"):
+            self.send_response(200)
+            self.send_header("Content-Length", "15")
+            self.end_headers()
+            self.wfile.write(b"hello")
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_RDWR)
+            self.close_connection = True
+            return
+        if body.get("slow_stream"):
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            for _ in range(10):
+                try:
+                    self.wfile.write(b"5\r\nhello\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    return
+                time.sleep(0.05)
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            return
+        status = body.get("status", getattr(self.server, "status", 200))
+        self.reply(self.server.name.encode(), status)
 
-    def reply(self, data):
-        self.send_response(200)
+    def reply(self, data, status=200):
+        self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -99,6 +149,247 @@ class Gateway(unittest.TestCase):
     def test_a_cut_reply_looks_cut(self):
         with self.assertRaises(http.client.IncompleteRead):
             self.call(chat("q", die=True))
+
+    def test_a_cut_content_length_reply_looks_cut_and_clears_affinity(self):
+        talk = G.conversation(json.dumps(chat("cut_cl_q")).encode(), "k")
+        with self.assertRaises(http.client.IncompleteRead):
+            self.call(chat("cut_cl_q", cut_cl=True))
+        self.assertNotIn(talk, self.router.known)
+
+    def test_malformed_chunked_framing_looks_cut_and_clears_affinity(self):
+        for label, wire in (
+            ("zero_only", "5\r\nhello\r\n0"),
+            ("bad_sep", "5\r\nhelloXX0\r\n\r\n"),
+            ("plus_zero", "5\r\nhello\r\n+0\r\n\r\n"),
+            ("hex_prefix", "5\r\nhello\r\n0x0\r\n\r\n"),
+        ):
+            talk = G.conversation(json.dumps(chat(f"chunk_{label}")).encode(), "k")
+            with self.assertRaises(http.client.IncompleteRead, msg=label):
+                self.call(chat(f"chunk_{label}", raw_chunked=wire))
+            self.assertNotIn(talk, self.router.known, label)
+
+    def test_client_cancel_preserves_affinity(self):
+        where = self.call(chat("cancel_me"))[1]
+        talk = G.conversation(json.dumps(chat("cancel_me")).encode(), "k")
+        payload = json.dumps(chat("cancel_me", slow_stream=True)).encode()
+        req = (
+            f"POST /v1/chat/completions HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.gw.server_port}\r\n"
+            f"Authorization: k\r\n"
+            f"Content-Length: {len(payload)}\r\n\r\n"
+        ).encode() + payload
+        with socket.create_connection(("127.0.0.1", self.gw.server_port), timeout=10) as s:
+            s.sendall(req)
+            buf = b""
+            while b"hello" not in buf:
+                chunk = s.recv(4096)
+                self.assertTrue(chunk, "expected body chunk before cancelling")
+                buf += chunk
+            self.assertIn(b"200", buf)
+        time.sleep(0.25)
+        self.assertIn(talk, self.router.known)
+        self.assertEqual(self.call(chat("cancel_me"))[1], where)
+        self.assertEqual([b.running for b in self.router.backends], [0, 0])
+
+    def test_invalid_raw_request_lines_return_400_without_backend_touch(self):
+        host = f"Host: 127.0.0.1:{self.gw.server_port}\r\n\r\n".encode("ascii")
+        orig_acquire = self.router.acquire_gen
+        calls = []
+
+        def spy_acquire(*args, **kwargs):
+            calls.append((args, kwargs))
+            return orig_acquire(*args, **kwargs)
+
+        self.router.acquire_gen = spy_acquire
+        try:
+            bad_lines = (
+                (b"GET /v1/models/\xc3\xa9 HTTP/1.1\r\n", host),
+                (b"GET /v1/models\xa0 HTTP/1.1\r\n", host),
+                (b"GET /v1/models HTTP/1.1\xa0\r\n", host),
+                (b"GET /v1/models HTTP/1.1\x85\r\n", host),
+                (b"GET /v1/models HTTP/1.1\x1c\r\n", host),
+                (b"GET /v1/models HTTP/1.1\x1f\r\n", host),
+                (b"GET /v1/models \r\n", host),
+                (b"GET  /v1/models\r\n", host),
+                (b"GET /v1/models HTTP/1.1", b""),   # unterminated EOF
+            )
+            for line, extra in bad_lines:
+                with socket.create_connection(("127.0.0.1", self.gw.server_port), timeout=10) as s:
+                    s.sendall(line + extra)
+                    if not extra:
+                        s.shutdown(socket.SHUT_WR)
+                    resp = s.recv(4096)
+                self.assertTrue(resp.startswith(b"HTTP/1.1 400 "), (line, resp))
+        finally:
+            self.router.acquire_gen = orig_acquire
+        self.assertEqual(calls, [])
+        self.assertEqual([m.seen for m in self.models], [[], []])
+        self.assertEqual([b.running for b in self.router.backends], [0, 0])
+
+    def test_unhealthy_backend_gets_no_requests(self):
+        self.router.set_up(self.router.backends[0], False)
+        self.assertEqual({self.call(chat(f"q{i}"))[1] for i in range(8)}, {"b"})
+        self.router.set_up(self.router.backends[1], False)
+        self.assertEqual(self.call(chat("none"))[0], 503)
+
+    def test_health_probe_marks_and_recovers_backend_without_body_stall(self):
+        self.models[0].health_status = 503
+        self.models[0].stall_health_body = True
+        t0 = time.monotonic()
+        self.router.probe_once()
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0)
+        self.assertFalse(self.router.backends[0].up)
+        self.assertTrue(self.router.backends[1].up)
+        self.assertEqual({self.call(chat(f"h{i}"))[1] for i in range(6)}, {"b"})
+        self.models[0].health_status = 200
+        self.models[0].stall_health_body = False
+        self.router.probe_once()
+        self.assertTrue(self.router.backends[0].up)
+
+    def test_5xx_and_disconnect_do_not_pin_and_clear_stale_affinity(self):
+        talk = G.conversation(json.dumps(chat("fail_new")).encode(), "k")
+        self.assertEqual(self.call(chat("fail_new", status=503))[0], 503)
+        self.assertNotIn(talk, self.router.known)
+
+        self.call(chat("sticky"))
+        stale_talk = G.conversation(json.dumps(chat("sticky")).encode(), "k")
+        self.assertIn(stale_talk, self.router.known)
+        self.assertEqual(self.call(chat("sticky", status=503))[0], 503)
+        self.assertNotIn(stale_talk, self.router.known)
+
+        self.call(chat("sticky"))
+        self.assertIn(stale_talk, self.router.known)
+        self.assertEqual(self.call(chat("sticky", drop=True))[0], 502)
+        self.assertNotIn(stale_talk, self.router.known)
+
+    def test_delayed_503_and_delayed_truncated_200_do_not_erase_newer_success(self):
+        where = self.call(chat("race_talk"))[1]
+        talk = G.conversation(json.dumps(chat("race_talk")).encode(), "k")
+        slow_res = []
+        t = threading.Thread(target=lambda: slow_res.append(self.call(chat("race_talk", status=503, wait=0.4))))
+        t.start()
+        time.sleep(0.1)
+        self.assertEqual(self.call(chat("race_talk")), (200, where))
+        t.join()
+        self.assertEqual(slow_res[0][0], 503)
+        self.assertIn(talk, self.router.known)
+        self.assertEqual(self.call(chat("race_talk"))[1], where)
+
+        # Older request starts first, delays headers, then returns truncated 200 after a newer 200 succeeds.
+        cut_err = []
+
+        def slow_cut():
+            try:
+                self.call(chat("race_talk", cut_cl=True, wait=0.4))
+            except http.client.IncompleteRead as e:
+                cut_err.append(e)
+
+        t2 = threading.Thread(target=slow_cut)
+        t2.start()
+        time.sleep(0.1)
+        self.assertEqual(self.call(chat("race_talk")), (200, where))
+        t2.join()
+        self.assertEqual(len(cut_err), 1)
+        self.assertIn(talk, self.router.known)
+        self.assertEqual(self.call(chat("race_talk"))[1], where)
+
+    def test_retry_preserves_original_generation_against_newer_success(self):
+        # Older request acquires backend A (gen 1), blocks on connect while newer request succeeds on B (gen 2),
+        # then older connect fails and retries on B with a truncated 200. It must not erase B's gen 2 affinity.
+        talk = G.conversation(json.dumps(chat("retry_race")).encode(), "k")
+        a_addr = self.router.backends[0].addr
+        started_a, release_a = threading.Event(), threading.Event()
+        orig_connect = G._Conn.connect
+        failed_once = [False]
+
+        def patched_connect(conn):
+            if f"{conn.host}:{conn.port}" == a_addr and not failed_once[0]:
+                failed_once[0] = True
+                started_a.set()
+                release_a.wait(timeout=5)
+                raise OSError("simulated connect failure on A")
+            return orig_connect(conn)
+
+        self.router.turn = -1   # ensure first acquire picks backend A (index 0)
+        G._Conn.connect = patched_connect
+        try:
+            older_err = []
+
+            def run_older():
+                try:
+                    self.call(chat("retry_race", cut_cl=True))
+                except http.client.IncompleteRead as e:
+                    older_err.append(e)
+
+            t = threading.Thread(target=run_older)
+            t.start()
+            self.assertTrue(started_a.wait(timeout=5))
+            # Backend A has running=1, so newer request routes to backend B and pins gen 2.
+            self.assertEqual(self.call(chat("retry_race")), (200, "b"))
+            release_a.set()
+            t.join(timeout=5)
+            self.assertEqual(len(older_err), 1)
+            self.assertIn(talk, self.router.known)
+            self.assertIs(self.router.known[talk][0], self.router.backends[1])
+        finally:
+            G._Conn.connect = orig_connect
+
+    def test_4xx_does_not_create_or_evict_affinity(self):
+        talk_new = G.conversation(json.dumps(chat("bad_new")).encode(), "k")
+        self.assertEqual(self.call(chat("bad_new", status=400))[0], 400)
+        self.assertNotIn(talk_new, self.router.known)
+
+        where = self.call(chat("keep_me"))[1]
+        talk_old = G.conversation(json.dumps(chat("keep_me")).encode(), "k")
+        self.assertEqual(self.call(chat("keep_me", status=400))[0], 400)
+        self.assertIn(talk_old, self.router.known)
+        self.assertEqual(self.call(chat("keep_me"))[1], where)
+
+    def test_concurrent_acquire_and_http_load_balance(self):
+        a, b = self.router.backends
+        self.router.count(a, 1)
+        barrier = threading.Barrier(2)
+        picked = [None, None]
+
+        def worker(idx):
+            barrier.wait()
+            picked[idx] = self.router.acquire(f"conc-{idx}")
+
+        ts = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(set(picked), {a, b})
+        self.assertEqual([a.running, b.running], [2, 1])
+        for x in picked:
+            self.router.count(x, -1)
+        self.router.count(a, -1)
+
+        # Synchronized HTTP burst across 8 concurrent unique conversations.
+        hbarrier = threading.Barrier(8)
+        results = [None] * 8
+
+        def hworker(idx):
+            hbarrier.wait()
+            results[idx] = self.call(chat(f"burst-{idx}", wait=0.15))
+
+        hts = [threading.Thread(target=hworker, args=(i,)) for i in range(8)]
+        for t in hts:
+            t.start()
+        for t in hts:
+            t.join()
+        self.assertEqual([r[0] for r in results], [200] * 8)
+        self.assertEqual(sum(1 for _, body in results if body == "a"), 4)
+        self.assertEqual(sum(1 for _, body in results if body == "b"), 4)
+        self.assertEqual([a.running, b.running], [0, 0])
+
+    def test_invalid_backend_addresses_rejected(self):
+        for bad in ([], [""], ["127.0.0.1:abc"], ["127.0.0.1:70000"], ["http://127.0.0.1:8001"],
+                    ["bad host:8001"], ["a..b.invalid:8000"]):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                G.Router(bad)
 
     def test_refusals(self):
         self.assertEqual(self.call(None, "/metrics", method="GET")[0], 404)
