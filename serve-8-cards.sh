@@ -5,6 +5,7 @@
 #
 # For cards 0-3 on the first CPU (NUMA node 0) and 4-7 on the second (node 1). Check yours with: nvidia-smi topo -m
 # Fill CACHE_DIR first with one start of serve.sh (GMU=0.92). Needs about 480 GB of free host memory.
+# KV_RAM=64 in front keeps old conversations of both servers in host memory: about 610 GB in total.
 set -euo pipefail
 cd "$(dirname "$0")"
 NAME=chorus-a GPUS=0,1,2,3 NUMA=0 PORT=8001 ./serve.sh

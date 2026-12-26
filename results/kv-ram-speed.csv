@@ -1,0 +1,9 @@
+task,streams,total_tok_s_kv_ram_0,total_tok_s_kv_ram_64
+prose,1,286.6,291.2
+code,1,624.4,627.8
+prose,8,835.9,833.0
+code,8,1422.4,1287.1
+prose,16,1231.6,1230.5
+code,16,1808.0,1821.0
+prose,32,1696.2,1673.0
+code,32,2708.7,2473.8

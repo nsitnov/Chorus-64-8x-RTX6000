@@ -1,7 +1,11 @@
 """python3 -m unittest discover tests   (no GPU, no network, no vLLM)"""
 import json
+import os
 import re
+import shlex
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -59,6 +63,26 @@ class Files(unittest.TestCase):
         spec = json.loads(re.search(r"^SPEC='(.*)'$", s, re.M).group(1))
         self.assertEqual((spec["num_speculative_tokens_per_batch_size"], spec["num_speculative_tokens"]), (F.SCHEDULE, F.MAX_K))
         self.assertIn("--max-num-seqs 64", s)
+
+    def serve(self, **env):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "config.json").write_text("{}")
+            env = {"PATH": os.environ["PATH"], "MODEL_DIR": d, "CACHE_DIR": d, "DRYRUN": "1", **env}
+            r = subprocess.run(["bash", str(ROOT / "serve.sh")], env=env, capture_output=True, text=True)
+            return r.returncode, shlex.split(r.stdout)
+
+    def test_host_memory_is_off_unless_asked_for(self):
+        for env in ({}, {"KV_RAM": "0"}):
+            code, cmd = self.serve(**env)
+            self.assertEqual((code, cmd[cmd.index("--shm-size") + 1], [x for x in cmd if x.startswith("--kv-")]), (0, "32g", ["--kv-cache-dtype"]))
+
+    def test_host_memory(self):
+        code, cmd = self.serve(KV_RAM="64")
+        after = lambda flag: cmd[cmd.index(flag) + 1]
+        self.assertEqual((code, after("--shm-size"), after("--kv-offloading-size")), (0, "100g", "64"))
+        self.assertEqual(json.loads(after("--kv-transfer-config"))["kv_connector"], "OffloadingConnector")
+        for bad in ("64G", "-1", "6.4"):
+            self.assertNotEqual(self.serve(KV_RAM=bad)[0], 0)
 
     def test_trap(self):
         loop = "if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }\n"

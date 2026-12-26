@@ -12,6 +12,9 @@ well its recent guesses did. In our benchmark that gave up to 4,044 tokens per s
 We run it on one Supermicro AS-5126GS-TNRT with eight cards: two servers of four cards each, and one gateway that gives them a
 single address.
 
+**New, 26 December 2026:** old conversations can stay in ordinary host memory. A 782K-token conversation that was pushed off the
+cards now answers after 2.0 s instead of 26.1 s. [More below](#old-conversations-stay-in-host-memory).
+
 The adaptive draft width and the 64-stream tuning were created by **sero ([@0xSero](https://x.com/0xSero))**.
 
 ![Total output speed at 16, 32 and 64 streams: Chorus-64 against the baseline](assets/streams.svg)
@@ -62,6 +65,41 @@ The limits are chosen so that a step never exceeds 384 rows: 48 streams × 8, or
 and the card-to-card transfers are sized for exactly that. Accepted tokens still go through DSpark's own verification,
 which is unchanged.
 
+## Old conversations stay in host memory
+
+The cards of one server hold the cache of 3.56M tokens. With several long conversations that fills up, and the oldest is thrown out.
+When its user comes back, the model has to read everything again, which takes 26 s for 782K tokens.
+
+With `KV_RAM=64` the server also keeps a copy of the cache in 64 GiB of ordinary host memory. This model needs only 896 bytes per
+token, so that is room for about 74M tokens, some 20 times what fits on the cards. A returning conversation is copied back:
+
+![Seconds until the first token when a conversation returns: read again from the start, or copied back from host memory](assets/kv-ram.svg)
+
+| Conversation | Read again from the start | Copied back from host memory | Never left the cards |
+|---:|---:|---:|---:|
+| 100K tokens | 2.57 s | **0.29 s** | 0.24 s |
+| 401K tokens | 11.5 s | **1.16 s** | 1.01 s |
+| 782K tokens | 26.1 s | **1.96 s** | 2.08 s |
+| 782K tokens, while another answer is being written | 27.8 s | **2.66 s** | |
+
+Time to the first token, one run each. Before each return, 5.5M tokens of other documents had pushed the conversation off the cards.
+
+- **The answers stay right.** All hidden codes were found. After a return the answer was letter for letter the one given from the
+  cards' own cache, in 3 of 3 tests. When five conversations came back at once the wording differed, as it also does without this
+  option.
+- **Writing is about as fast as before.** One stream: 291 against 287 tokens/s for prose, 628 against 624 for code. At 32 streams
+  prose was 1,673 against 1,696. Code was 2,474 against 2,709, but the server without the option also gave 2,389 in another run.
+- **Reading a new long prompt takes a little longer:** 3 % at 782K tokens and 8 % at 401K. At 100K it was 3.9 s against 2.6 s.
+- **It costs memory:** about 64 GiB more per server. A restart empties it.
+
+**The first day of real use** (26 hours, one of our two servers): 5,433 answers with no errors, and about 2 million tokens copied
+back. The long conversations among them, 500K–780K tokens, gave their first token after 1.4–4.9 s, except one that took 10.8 s because
+263K of its tokens had to be read anew. One day is too short for conclusions about the gain. We have not yet run both servers
+with this option at the same time.
+
+This is vLLM's own offloading connector together with vLLM-Moet's change that stores one copy of this model's cache instead of four.
+We only switched it on, sized it and measured it.
+
 ## Results from real use
 
 We ran both servers behind one gateway for almost nine days of everyday use, with many very long conversations.
@@ -102,11 +140,14 @@ more than 8 requests on one server at the same time. It shows stability and spee
 ## What it costs
 
 - **Half the KV cache.** 3.56M tokens per server instead of 7.26M: more streams need more memory for GPU graphs. That is still
-  3.4 full 1M-token conversations. If you serve a few users with huge contexts, 8 streams may suit you better.
+  3.4 full 1M-token conversations, and [host memory](#old-conversations-stay-in-host-memory) can hold the ones that no longer fit. If you
+  serve a few users with huge contexts, 8 streams may suit you better.
 - **A lone greedy code request can be slower.** 455 against 511 tokens/s in one of our two tests, 603 against 593 in the other.
 - **Little gain at low load.** From 1 to 8 streams, code and editing stay within a few percent and prose gains 3–14 %. The
   exception is the greedy case above.
 - **Each stream slows down as more join.** At 64 streams one stream gets about 69 tokens/s for code and 41 for prose.
+- **A start can crash.** 2 of our 7 recorded starts stopped while capturing the GPU graphs, with `CUDA_ERROR_LAUNCH_FAILED` in the log: one
+  with `KV_RAM`, one without. We do not know the cause. Starting again worked.
 - **Quality was not measured on this exact build.** The same engine without the adaptive width scored 196/200 on
   GSM8K in sero's test.
 
@@ -115,7 +156,7 @@ more than 8 requests on one server at the same time. It shows stability and spee
 You need:
 
 - Four RTX PRO 6000 Blackwell cards (96 GB) that can reach each other over PCIe peer-to-peer.
-- About 240 GB of free host memory for every four cards.
+- About 240 GB of free host memory for every four cards, or about 305 GB with `KV_RAM=64`.
 - Docker with the NVIDIA container toolkit, and the DeepSeek-V4.1-Flash-1214 checkpoint (about 510 GB).
 
 Host setup is described in [vLLM-Moet's guide](https://github.com/kacper-daftcode/vLLM-Moet/blob/main/docs/dsv41-sm120.md).
@@ -131,6 +172,21 @@ docker logs -f chorus-64         # wait for "Application startup complete"
 docker rm -f chorus-64
 NUMA=0 ./serve.sh                # every later start, about 12 minutes; NUMA = the node your four cards sit on
 ```
+
+To keep old conversations in host memory, add `KV_RAM=64` (GiB):
+
+```bash
+NUMA=0 KV_RAM=64 ./serve.sh
+```
+
+It is working when this counter grows after a conversation comes back. It counts the tokens taken from host memory:
+
+```bash
+curl -s http://127.0.0.1:8001/metrics | grep external_prefix_cache_hits_total
+```
+
+If the log says `host_register failed`, copies are slower than they could be. We see it on three of our four cards, and the times above
+include it.
 
 Check that the adaptive width is on. If this line is missing, the server runs on the fixed table instead:
 
@@ -156,6 +212,10 @@ docker rm -f chorus-64
 ./serve-8-cards.sh               # needs MODEL_DIR and CACHE_DIR as above; then use port 8000
 ```
 
+With `KV_RAM=64` in front, both servers keep old conversations in host memory, about 610 GB in total. The gateway forgets a
+conversation after 30 idle minutes and may then pick the server that does not have it. A longer time (`FORGET_S` in `gateway.py`)
+should suit this option better, but we have not tried one.
+
 It starts one server on cards 0–3 and one on cards 4–7, each on its own CPU socket, waits for both and then runs
 [`gateway.py`](gateway.py). The gateway sends every message of a conversation to the server that already has it in its cache.
 Otherwise a 500K-token conversation would have to be read again from the start. A new conversation goes to the server with fewer
@@ -164,7 +224,8 @@ requests running, and if one server stops, the other takes over new requests.
 This gateway is a small version written for this repository. Ours follows the same rule and adds user keys and limits. The
 real-use numbers above were measured with ours.
 
-**Measure it yourself** on an otherwise idle server: `python3 bench/streams.py --streams 16,32,64`
+**Measure it yourself** on an otherwise idle server: `python3 bench/streams.py --streams 16,32,64` for speed, and
+`python3 bench/kv_return.py` for returning conversations.
 
 ## How we measured
 
@@ -174,6 +235,8 @@ real-use numbers above were measured with ours.
   endings, one run per cell.
 - **1 to 8 streams:** a separate set of 16 prompts per task, median of three runs. It was also run at 16 streams and gave
   1.4× for code, 1.6× for prose and 1.3× for editing.
+- **Returning conversations:** the steps of `bench/kv_return.py`, a tidied copy of the script we used. Synthetic documents with three hidden
+  codes each, greedy, on the same four cards with and without the option.
 - **Fixed-length table:** sero's own sweep with his own tool, on the same machine. We did not repeat it.
 - **Real use:** output speed is output tokens divided by the time from first to last token, for answers of at least 50 tokens.
   It was measured at our API gateway, so first-token times include it.
@@ -197,7 +260,7 @@ All numbers are in [`results/`](results).
 
 - **sero ([@0xSero](https://x.com/0xSero))**: the adaptive draft width, the 64-stream configuration and the sweeps behind it.
 - **[vLLM-Moet](https://github.com/kacper-daftcode/vLLM-Moet)** by kacper-daftcode: the engine, its RTX PRO 6000 kernels and the
-  base image. Most of the speed comes from there.
+  base image. Most of the speed comes from there, and so does the compact copy in host memory.
 - **[vLLM](https://github.com/vllm-project/vllm)** and **DeepSeek**, for the server and the model.
 
 This is an independent project. DeepSeek's name and logo belong to DeepSeek, and NVIDIA and RTX PRO are trademarks of NVIDIA, and

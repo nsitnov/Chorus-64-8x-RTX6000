@@ -13,11 +13,12 @@ STYLE = """<style>
 </style>"""
 
 
-def column(x, y, w, h, cls, tip):   # 4 px rounded cap, square at the baseline
-    return (f'<path class="{cls}" d="M{x:.1f} {y + h:.1f}V{y + 4:.1f}q0-4 4-4h{w - 8}q4 0 4 4V{y + h:.1f}z"><title>{tip}</title></path>')
+def column(x, y, w, h, cls, tip):   # 4 px rounded cap (less on a very low column), square at the baseline
+    r = round(min(4, h), 1)
+    return (f'<path class="{cls}" d="M{x:.1f} {y + h:.1f}V{y + r:.1f}q0-{r} {r}-{r}h{w - 2 * r}q{r} 0 {r} {r}V{y + h:.1f}z"><title>{tip}</title></path>')
 
 
-def plot(x0, y0, w, h, top, step, groups):
+def plot(x0, y0, w, h, top, step, groups, show=lambda v: f"{int(v + .5):,}", unit="tok/s"):
     """groups: [(label, [(value, class, name), ...]), ...]"""
     out = []
     for v in range(0, top + 1, step):
@@ -29,8 +30,8 @@ def plot(x0, y0, w, h, top, step, groups):
         left = x0 + slot * (i + .5) - (len(bars) * bw + (len(bars) - 1) * gap) / 2
         for j, (v, cls, name) in enumerate(bars):
             bh, x = h * v / top, left + j * (bw + gap)
-            out.append(column(x, y0 + h - bh, bw, bh, cls, f"{name}, {label}: {int(v + .5):,} tok/s"))
-            out.append(f'<text class="v" x="{x + bw / 2:.1f}" y="{y0 + h - bh - 6:.1f}" text-anchor="middle">{int(v + .5):,}</text>')
+            out.append(column(x, y0 + h - bh, bw, bh, cls, f"{name}, {label}: {show(v)} {unit}"))
+            out.append(f'<text class="v" x="{x + bw / 2:.1f}" y="{y0 + h - bh - 6:.1f}" text-anchor="middle">{show(v)}</text>')
         out.append(f'<text x="{x0 + slot * (i + .5):.1f}" y="{y0 + h + 18}" text-anchor="middle">{label}</text>')
     return "".join(out)
 
@@ -55,3 +56,11 @@ short = lambda v: "0" if v == 0 else f"{v // 1000}K"
 rows = list(csv.DictReader(open(ROOT / "results/real-traffic.csv")))
 save("context.svg", 810, 330, "Output speed barely depends on conversation length", "Median tokens per second of one answer in real traffic, by prompt length in tokens.",
      plot(70, 90, 710, 190, 600, 200, [(f'{short(int(r["prompt_tokens_from"]))}–{short(int(r["prompt_tokens_to"]))}', [(float(r["decode_p50_tok_s"]), "s1", "Median")]) for r in rows]))
+
+rows = [r for r in csv.DictReader(open(ROOT / "results/kv-ram.csv")) if r["test"].startswith("back_after")]
+get = {(r["prompt_tokens"], r["kv_ram_gib"]): float(r["first_token_s"]) for r in rows}
+body = ('<rect class="s2" x="24" y="66" width="10" height="10" rx="2"/><text x="40" y="75">Read again from the start</text>'
+        '<rect class="s1" x="250" y="66" width="10" height="10" rx="2"/><text x="266" y="75">Copied back from host memory (KV_RAM=64)</text>')
+save("kv-ram.svg", 810, 370, "A conversation that was pushed off the cards comes back", "Seconds until the first token, by length of the conversation. Lower is better.",
+     body + plot(70, 110, 710, 210, 30, 10, [(f"{int(n) // 1000}K tokens", [(get[n, "0"], "s2", "Read again"), (get[n, "64"], "s1", "From host memory")])
+                                             for n in ("100384", "401311", "782484")], lambda v: f"{v:.1f}", "s"))
