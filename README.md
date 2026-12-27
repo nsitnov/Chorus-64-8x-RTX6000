@@ -94,8 +94,10 @@ Time to the first token, one run each. Before each return, 5.5M tokens of other 
 
 **The first day of real use** (26 hours, one of our two servers): 5,433 answers with no errors, and about 2 million tokens copied
 back. The long conversations among them, 500K–780K tokens, gave their first token after 1.4–4.9 s, except one that took 10.8 s because
-263K of its tokens had to be read anew. One day is too short for conclusions about the gain. We have not yet run both servers
-with this option at the same time.
+263K of its tokens had to be read anew. One day is too short for conclusions about the gain.
+
+After 35 hours without a server error, and with the same writing speed as the server beside it, we switched the option on for the
+other server too. Both now run with it. That is new: we have no results from the two together yet.
 
 This is vLLM's own offloading connector together with vLLM-Moet's change that stores one copy of this model's cache instead of four.
 We only switched it on, sized it and measured it.
