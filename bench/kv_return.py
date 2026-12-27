@@ -40,7 +40,7 @@ def ask(url, model, text, limit):
     body = {"model": model, "messages": [{"role": "user", "content": text + QUESTION}], "temperature": 0, "max_tokens": limit,
             "stream": True, "stream_options": {"include_usage": True}, "chat_template_kwargs": {"enable_thinking": False}}
     req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
-    start, first, usage, out = time.time(), None, None, []
+    start, first, usage, out = time.monotonic(), None, None, []
     with urllib.request.urlopen(req, timeout=900) as r:
         for line in r:
             line = line.strip()
@@ -50,9 +50,10 @@ def ask(url, model, text, limit):
             usage = d.get("usage") or usage
             piece = "".join((c.get("delta") or {}).get("content") or "" for c in d.get("choices", []))
             if piece:
-                first = first or time.time()
+                first = first or time.monotonic()
                 out.append(piece)
-    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
     return {"prompt_tokens": usage["prompt_tokens"], "cached_tokens": cached, "first_token_s": round(first - start, 2)}, "".join(out)
 
 
@@ -60,10 +61,10 @@ def run(url, model, seed, scale=1.0, flood=7):
     docs = {name: document(name, tokens * scale, seed) for name, tokens in SIZES.items()}
     for step in ("first", "again", "flood", "back"):
         if step == "flood":
-            start = time.time()
+            start = time.monotonic()
             for i in range(flood):
                 ask(url, model, document(f"flood{i}", 780_000 * scale, seed)[0], 8)
-            yield {"step": step, "documents": flood, "seconds": round(time.time() - start, 1)}
+            yield {"step": step, "documents": flood, "seconds": round(time.monotonic() - start, 1)}
             continue
         for name, (text, codes) in docs.items():
             row, answer = ask(url, model, text, 300)

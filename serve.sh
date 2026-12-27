@@ -16,7 +16,10 @@ set -euo pipefail
 IMAGE=${IMAGE:-chorus-64:r43} NAME=${NAME:-chorus-64} GPUS=${GPUS:-0,1,2,3} NUMA=${NUMA:-} PORT=${PORT:-8001}
 CONTEXT=${CONTEXT:-1048576} GMU=${GMU:-0.94} IMAGES=${IMAGES:-4} KV_RAM=${KV_RAM:-0}
 [ -f "$MODEL_DIR/config.json" ] || { echo "$MODEL_DIR has no config.json" >&2; exit 1; }
-[ "$(tr ',' '\n' <<< "$GPUS" | grep -c .)" = 4 ] || { echo "GPUS must name four cards" >&2; exit 1; }
+IFS=',' read -r -a _gpus <<< "$GPUS"
+[ "${#_gpus[@]}" -eq 4 ] && [[ "$GPUS" != *, && ! "$GPUS" =~ [[:space:]] ]] && printf '%s\n' "${_gpus[@]}" | awk 'length && !seen[$0]++ {c++} END {exit (c != 4)}' || {
+  echo "GPUS must name four distinct cards" >&2; exit 1
+}
 [[ "$KV_RAM" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "KV_RAM must be a whole number of GiB, got '$KV_RAM'" >&2; exit 1; }
 
 # vLLM-Moet's served switches. The ones that differ from its launcher are in the first group.
@@ -86,7 +89,7 @@ fi
 CMD=(docker run -d --name "$NAME" --restart no
   --gpus "\"device=$GPUS\"" -p "127.0.0.1:$PORT:8000"
   --shm-size "${SHM}g" --ulimit memlock=-1:-1 --ulimit stack=67108864
-  --cap-drop ALL "${CAPS[@]}" --security-opt no-new-privileges
+  --cap-drop ALL ${CAPS[@]+"${CAPS[@]}"} --security-opt no-new-privileges
   -v "$MODEL_DIR:/model:ro" -v "$CACHE_DIR/dot-cache:/root/.cache" -v "$CACHE_DIR/deep_gemm:/root/.deep_gemm"
   "${ENVS[@]}" "$IMAGE"
   --model /model --served-model-name deepseek --tensor-parallel-size 4
@@ -95,8 +98,8 @@ CMD=(docker run -d --name "$NAME" --restart no
   --kv-cache-dtype nvfp4_ds_mla --attention-config '{"indexer_kv_dtype":"mxfp4","indexer_tp_shard_min_rows":2048}'
   --gpu-memory-utilization "$GMU" --max-model-len "$CONTEXT"
   --max-num-seqs 64 --max-num-batched-tokens 8192 --max-cudagraph-capture-size 384
-  --moe-backend b12x --speculative-config "$SPEC" --compilation-config "$GRAPHS" "${KV[@]}"
-  --engram-config '{"cpu_offload":true,"use_thp":true}' "${NUMA_ARGS[@]}" "${MM[@]}"
+  --moe-backend b12x --speculative-config "$SPEC" --compilation-config "$GRAPHS" ${KV[@]+"${KV[@]}"}
+  --engram-config '{"cpu_offload":true,"use_thp":true}' ${NUMA_ARGS[@]+"${NUMA_ARGS[@]}"} "${MM[@]}"
   --allowed-media-domains media.invalid                 # pictures only as base64: the server never fetches a URL
   --enable-prompt-tokens-details --enable-force-include-usage
   --host 0.0.0.0 --port 8000)
