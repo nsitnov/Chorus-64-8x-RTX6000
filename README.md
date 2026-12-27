@@ -12,8 +12,10 @@ well its recent guesses did. In our benchmark that gave up to 4,044 tokens per s
 We run it on one Supermicro AS-5126GS-TNRT with eight cards: two servers of four cards each, and one gateway that gives them a
 single address.
 
-**New, 26 December 2026:** old conversations can stay in ordinary host memory. A 782K-token conversation that was pushed off the
-cards now answers after 2.0 s instead of 26.1 s. [More below](#old-conversations-stay-in-host-memory).
+**New, 27 December 2026:**
+- **Host-RAM KV offload (`KV_RAM=64`) now enables `VLLM_MOET_KV_SWAP_ASYNC=1` automatically:** pins all 4/4 TP ranks cleanly instead of falling back to unpinned synchronous DMA on 3 of 4 ranks. Measured on four cards: RAM-to-GPU load rose **10×** (`4.9 → 49.2 GB/s`), GPU-to-RAM store rose **6.2×** (`3.8 → 23.5 GB/s`), and returning a pushed-out 782K-token conversation dropped from **2.52 s to 1.85 s** (vs 26.1 s read anew). [More below](#old-conversations-stay-in-host-memory).
+- **Single-stream greedy code fixed (`docker/feedback.py` v2):** lone greedy requests now use the same acceptance-priced thresholds (`K=3 / 5 / 7`) instead of forcing `K=7`, lifting lone greedy code by **+18%** (`454 → 537` tok/s aggregate, `468 → 554` per stream).
+- **24-hour gateway stickiness & host sysctl:** `serve-8-cards.sh` uses `--forget-s 86400` when `KV_RAM != 0`; `kernel.numa_balancing = 0` and `vm.swappiness = 1` keep both NUMA sockets balanced.
 
 The adaptive draft width and the 64-stream tuning were created by **sero ([@0xSero](https://x.com/0xSero))**.
 
@@ -55,7 +57,7 @@ No fixed length is right for everything. Sero measured this at 32 streams (token
 | 5 | 2,603 | 1,417 | 3,190 |
 | 7 | **2,631** | 1,282 | **3,481** |
 
-Chorus-64 picks the length at every step. The rule is 43 lines, in [`docker/feedback.py`](docker/feedback.py):
+Chorus-64 picks the length at every step. The rule is 38 lines, in [`docker/feedback.py`](docker/feedback.py):
 
 1. Each request keeps two running averages: how many of its first 3 and of its first 5 guesses were accepted.
 2. Before each step the averages of all running requests are combined.
@@ -97,10 +99,36 @@ back. The long conversations among them, 500K–780K tokens, gave their first to
 263K of its tokens had to be read anew. One day is too short for conclusions about the gain.
 
 After 35 hours without a server error, and with the same writing speed as the server beside it, we switched the option on for the
-other server too. Both now run with it. That is new: we have no results from the two together yet.
+other server too.
 
-This is vLLM's own offloading connector together with vLLM-Moet's change that stores one copy of this model's cache instead of four.
-We only switched it on, sized it and measured it.
+**Pinned async offload (`VLLM_MOET_KV_SWAP_ASYNC=1`, 27 December 2026):** without this switch, three of four TP workers failed
+`cudaHostRegister` at startup and stayed pageable (synchronous DMA at ~4–5 GB/s). Turning on `VLLM_MOET_KV_SWAP_ASYNC=1`
+(built into vLLM-Moet `-r43`, now set automatically by `serve.sh` whenever `KV_RAM != 0`) serializes host registration in 2 GiB
+chunks so all 4/4 ranks pin cleanly in ~34 s:
+
+| Metric (4 cards, `KV_RAM=64`, same synthetic suite) | Unpinned (1/4 ranks) | Pinned (`VLLM_MOET_KV_SWAP_ASYNC=1`, 4/4 ranks) | Change |
+|---|---:|---:|---:|
+| Host-RAM → GPU load throughput (`7.57 GB`) | `4.90 GB/s` (`1.55 s`) | **`49.20 GB/s`** (`0.15 s`) | **10.0×** |
+| GPU → host-RAM store throughput (`11.21 GB`) | `3.82 GB/s` (`2.93 s`) | **`23.51 GB/s`** (`0.48 s`) | **6.2×** |
+| Returning TTFT — 100K / 401K / 782K tokens | `0.30 / 1.29 / 2.52 s` | **`0.23 / 0.94 / 1.85 s`** | **−23% to −28%** |
+| Cold 5.5M-token prefill + offload flood (`7 × 782K`) | `196.0 s` | **`186.9 s`** | **−4.6%** |
+
+**Controlled A/B on four cards (`feedback.py` v2 + `VLLM_MOET_KV_SWAP_ASYNC=1`, without `CUBLAS_WORKSPACE_CONFIG=:4096:1`, full table in [`results/v2-async-kv-ab.csv`](results/v2-async-kv-ab.csv)):**
+
+| Benchmark (4 cards, `KV_RAM=64`, median) | v1 (`KV_SWAP_ASYNC=0`) | v2 + `KV_SWAP_ASYNC=1` (shipped) | Change |
+|---|---:|---:|---:|
+| Lone greedy code, 16-prompt panel (agg / per stream) | `454.4` / `467.7` tok/s | **`536.6` / `554.0` tok/s** | **+18.1% / +18.5%** |
+| Lone greedy code, 3-prompt panel (`n=6`) | `622.2` tok/s | **`632.7` tok/s** | **+1.7%** |
+| Lone greedy prose, 16-prompt panel (agg / per stream) | `298.4` / `302.9` tok/s | **`299.9` / `304.8` tok/s** | +0.5% |
+| Mixed 32K cold prefill beside decode (prefill / decode) | `32.1K` / `271.4` tok/s | `31.3K` / **`283.1` tok/s** | −2.5% / **+4.3%** |
+| Mixed 128K cold prefill beside decode (prefill / decode) | `31.7K` / `224.5` tok/s | **`32.9K` / `232.2` tok/s** | **+3.6% / +3.4%** |
+| 16 streams (`bench/streams.py`, code / prose) | `1,832` / `1,190` tok/s | **`1,874` / `1,218` tok/s** | **+2.3% / +2.4%** |
+| 32 streams (`bench/streams.py`, code / prose) | `2,660` / `1,661` tok/s | `2,447` / **`1,680` tok/s** | −8.0% / +1.1% *(1 run)* |
+
+Both production servers now run `feedback.py` v2 + `VLLM_MOET_KV_SWAP_ASYNC=1` (`KV_RAM=64`) with 4/4 pinned ranks each.
+
+This is vLLM's own offloading connector together with vLLM-Moet's single-copy and async-pinning patches.
+We only switched them on, sized the region and measured them.
 
 ## Results from real use
 
@@ -144,9 +172,15 @@ more than 8 requests on one server at the same time. It shows stability and spee
 - **Half the KV cache.** 3.56M tokens per server instead of 7.26M: more streams need more memory for GPU graphs. That is still
   3.4 full 1M-token conversations, and [host memory](#old-conversations-stay-in-host-memory) can hold the ones that no longer fit. If you
   serve a few users with huge contexts, 8 streams may suit you better.
-- **A lone greedy code request can be slower.** 455 against 511 tokens/s in one of our two tests, 603 against 593 in the other.
-- **Little gain at low load.** From 1 to 8 streams, code and editing stay within a few percent and prose gains 3–14 %. The
-  exception is the greedy case above.
+- **Fixed in `feedback.py` v2 (27 December 2026): lone greedy code is no longer slower.** In v1, forcing `K=7` for a single
+  greedy request gave `454` against `511` tokens/s on medium-acceptance code. Removing that override lets `n == 1` follow the
+  same `K=3 / 5 / 7` acceptance rule, raising lone greedy code to **`537` tok/s aggregate (`554` per stream, +18%)**, while
+  keeping high-acceptance editing (`604–612` / `686–702`), prose (`300`), and `abrun` code (`633` vs `622`) fast.
+- **Little gain at low load.** From 1 to 8 streams, code and editing stay within a few percent (apart from the +18% lone greedy
+  code fix above) and prose gains 3–14 %.
+- **Tested and skipped:** `CUBLAS_WORKSPACE_CONFIG=:4096:1` freed `+143 MiB/GPU` (`+3%` GPU KV: `3.56M → 3.67M` tokens),
+  but slowed mixed 32K/128K cold prefill beside decode by `12–19%` (`32.1K → 26.0K` tok/s) and short decode by `2–3%` on
+  `vLLM-Moet`, so it is intentionally left off (without it, 128K prefill beside decode runs at `32.9K tok/s` / `3.91 s`).
 - **Each stream slows down as more join.** At 64 streams one stream gets about 69 tokens/s for code and 41 for prose.
 - **A start can crash.** 2 of our 7 recorded starts stopped while capturing the GPU graphs, with `CUDA_ERROR_LAUNCH_FAILED` in the log: one
   with `KV_RAM`, one without. We do not know the cause. Starting again worked.
@@ -162,6 +196,13 @@ You need:
 - Docker with the NVIDIA container toolkit, and the DeepSeek-V4.1-Flash-1214 checkpoint (about 510 GB).
 
 Host setup is described in [vLLM-Moet's guide](https://github.com/kacper-daftcode/vLLM-Moet/blob/main/docs/dsv41-sm120.md).
+On dual-socket hosts running two NUMA-pinned servers with `KV_RAM=64`, disable automatic NUMA balancing and minimize swapping
+(takes effect immediately without reboot):
+
+```bash
+printf 'kernel.numa_balancing = 0\nvm.swappiness = 1\n' | sudo tee /etc/sysctl.d/99-llm-inference.conf
+sudo sysctl -p /etc/sysctl.d/99-llm-inference.conf
+```
 
 ```bash
 hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir /srv/models/DeepSeek-V4.1-Flash-1214
@@ -187,8 +228,8 @@ It is working when this counter grows after a conversation comes back. It counts
 curl -s http://127.0.0.1:8001/metrics | grep external_prefix_cache_hits_total
 ```
 
-If the log says `host_register failed`, copies are slower than they could be. We see it on three of our four cards, and the times above
-include it.
+With `KV_RAM=64`, `serve.sh` sets `VLLM_MOET_KV_SWAP_ASYNC=1` automatically, so all four workers serialize and pin the 64 GiB
+`/dev/shm` region in 2 GiB chunks (look for `Host-registered mmap region ... 68.72 GB in 33 chunk(s)` on all four ranks).
 
 Check that the adaptive width is on. If this line is missing, the server runs on the fixed table instead:
 
@@ -214,9 +255,9 @@ docker rm -f chorus-64
 ./serve-8-cards.sh               # needs MODEL_DIR and CACHE_DIR as above; then use port 8000
 ```
 
-With `KV_RAM=64` in front, both servers keep old conversations in host memory, about 610 GB in total. The gateway forgets a
-conversation after 30 idle minutes and may then pick the server that does not have it. A longer time (`FORGET_S` in `gateway.py`)
-should suit this option better, but we have not tried one.
+With `KV_RAM=64` in front, both servers keep old conversations in host memory, about 610 GB in total, and `serve-8-cards.sh`
+passes `--forget-s 86400` (24 hours) to [`gateway.py`](gateway.py) so overnight conversations return to the server that holds
+their host-RAM cache (without `KV_RAM`, the gateway defaults to 30 minutes).
 
 It starts one server on cards 0–3 and one on cards 4–7, each on its own CPU socket, waits for both and then runs
 [`gateway.py`](gateway.py). The gateway sends every message of a conversation to the server that already has it in its cache.

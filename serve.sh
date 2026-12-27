@@ -78,10 +78,12 @@ if [ -n "$NUMA" ]; then NUMA_ARGS=(--numa-bind --numa-bind-nodes "$NUMA" "$NUMA"
 if [ "$IMAGES" = 0 ]; then MM=(--language-model-only); else MM=(--mm-encoder-tp-mode data --limit-mm-per-prompt "{\"image\":$IMAGES}"); fi
 
 # A copy of the KV cache in one region of the container's /dev/shm. A conversation that was pushed off the cards is copied back
-# from there. Answers are kept too, not only prompts. A restart empties it.
+# from there. Answers are kept too, not only prompts. A restart empties it. VLLM_MOET_KV_SWAP_ASYNC=1 serializes host registration
+# across the four TP workers in 2 GiB chunks so all four ranks pin cleanly (10x faster RAM load, 6x faster store).
 SHM=32 KV=()
 if [ "$KV_RAM" != 0 ]; then
   SHM=$((36 + KV_RAM))
+  ENVS+=(-e VLLM_MOET_KV_SWAP_ASYNC=1)
   KV=(--kv-offloading-size "$KV_RAM"
     --kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"offload_prompt_only":false}}')
 fi

@@ -13,7 +13,7 @@ cd "$(dirname "$0")"
 WAIT_TIMEOUT_S=${WAIT_TIMEOUT_S:-3600}
 [[ "$WAIT_TIMEOUT_S" =~ ^[1-9][0-9]{0,7}$ ]] || { echo "WAIT_TIMEOUT_S must be a positive integer" >&2; exit 1; }
 GATEWAY=(python3 gateway.py --backends 127.0.0.1:8001,127.0.0.1:8002 --port 8000)
-if [ "${KV_RAM:-0}" != 0 ]; then GATEWAY+=(--forget-s 43200); fi   # 12 h affinity when host-RAM KV offload is on
+if [ "${KV_RAM:-0}" != 0 ]; then GATEWAY+=(--forget-s 86400); fi   # 24 h affinity when host-RAM KV offload is on
 NAME=chorus-a GPUS=0,1,2,3 NUMA=0 PORT=8001 ./serve.sh
 if ! NAME=chorus-b GPUS=4,5,6,7 NUMA=1 PORT=8002 ./serve.sh; then
   if [ "${DRYRUN:-0}" != 1 ]; then

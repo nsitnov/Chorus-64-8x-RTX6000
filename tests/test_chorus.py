@@ -46,9 +46,9 @@ class Width(unittest.TestCase):
             for a in range(8):
                 self.assertLessEqual(n * (width(batch(n, a)) + 1), 384)
 
-    def test_one_greedy_stream_takes_7_unless_it_reads_like_prose(self):
-        self.assertEqual([width(batch(1, a, 0)) for a in (1, 3)], [3, 7])
-        self.assertEqual(width(batch(1, 3, 1.0)), 5)
+    def test_one_greedy_stream_follows_acceptance(self):
+        self.assertEqual([width(batch(1, a, 0)) for a in (1, 3, 5, 7)], [3, 5, 7, 7])
+        self.assertEqual([width(batch(1, a, 1.0)) for a in (1, 3, 5, 7)], [3, 5, 7, 7])
 
     def test_new_requests_start_in_the_middle(self):
         self.assertEqual(width({str(i): NS(sampling_params=NS(temperature=1)) for i in range(8)}), 5)
@@ -80,11 +80,13 @@ class Files(unittest.TestCase):
         for env in ({}, {"KV_RAM": "0"}):
             code, cmd = self.serve(**env)
             self.assertEqual((code, cmd[cmd.index("--shm-size") + 1], [x for x in cmd if x.startswith("--kv-")]), (0, "32g", ["--kv-cache-dtype"]))
+            self.assertNotIn("VLLM_MOET_KV_SWAP_ASYNC=1", cmd)
 
     def test_host_memory(self):
         code, cmd = self.serve(KV_RAM="64")
         after = lambda flag: cmd[cmd.index(flag) + 1]
         self.assertEqual((code, after("--shm-size"), after("--kv-offloading-size")), (0, "100g", "64"))
+        self.assertIn("VLLM_MOET_KV_SWAP_ASYNC=1", cmd)
         self.assertEqual(json.loads(after("--kv-transfer-config"))["kv_connector"], "OffloadingConnector")
         for bad in ("64G", "-1", "6.4"):
             self.assertNotEqual(self.serve(KV_RAM=bad)[0], 0)
@@ -107,7 +109,7 @@ class Files(unittest.TestCase):
             env = {"PATH": os.environ["PATH"], "MODEL_DIR": d, "CACHE_DIR": d, "DRYRUN": "1", "KV_RAM": "64"}
             r = subprocess.run(["bash", str(ROOT / "serve-8-cards.sh")], env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(r.returncode, 0)
-            self.assertIn("--forget-s 43200", r.stdout.splitlines()[2])
+            self.assertIn("--forget-s 86400", r.stdout.splitlines()[2])
 
     def test_trap(self):
         loop = "if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }\n"
