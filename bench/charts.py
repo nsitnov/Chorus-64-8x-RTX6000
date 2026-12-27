@@ -18,7 +18,7 @@ def column(x, y, w, h, cls, tip):   # 4 px rounded cap (less on a very low colum
     return (f'<path class="{cls}" d="M{x:.1f} {y + h:.1f}V{y + r:.1f}q0-{r} {r}-{r}h{w - 2 * r}q{r} 0 {r} {r}V{y + h:.1f}z"><title>{tip}</title></path>')
 
 
-def plot(x0, y0, w, h, top, step, groups, show=lambda v: f"{int(v + .5):,}", unit="tok/s"):
+def plot(x0, y0, w, h, top, step, groups, show=lambda v: f"{int(v + .5):,}", unit="tok/s", bw=24, gap=16):
     """groups: [(label, [(value, class, name), ...]), ...]"""
     out = []
     for v in range(0, top + 1, step):
@@ -26,10 +26,10 @@ def plot(x0, y0, w, h, top, step, groups, show=lambda v: f"{int(v + .5):,}", uni
         out.append(f'<line class="g" x1="{x0}" x2="{x0 + w}" y1="{y:.1f}" y2="{y:.1f}"/><text x="{x0 - 8}" y="{y + 4:.1f}" text-anchor="end">{v:,}</text>')
     slot = w / len(groups)
     for i, (label, bars) in enumerate(groups):
-        bw, gap = 24, 16 if len(bars) > 1 else 0
-        left = x0 + slot * (i + .5) - (len(bars) * bw + (len(bars) - 1) * gap) / 2
+        g = gap if len(bars) > 1 else 0
+        left = x0 + slot * (i + .5) - (len(bars) * bw + (len(bars) - 1) * g) / 2
         for j, (v, cls, name) in enumerate(bars):
-            bh, x = h * v / top, left + j * (bw + gap)
+            bh, x = h * v / top, left + j * (bw + g)
             out.append(column(x, y0 + h - bh, bw, bh, cls, f"{name}, {label}: {show(v)} {unit}"))
             out.append(f'<text class="v" x="{x + bw / 2:.1f}" y="{y0 + h - bh - 6:.1f}" text-anchor="middle">{show(v)}</text>')
         out.append(f'<text x="{x0 + slot * (i + .5):.1f}" y="{y0 + h + 18}" text-anchor="middle">{label}</text>')
@@ -64,3 +64,24 @@ body = ('<rect class="s2" x="24" y="66" width="10" height="10" rx="2"/><text x="
 save("kv-ram.svg", 810, 370, "A conversation that was pushed off the cards comes back", "Seconds until the first token, by length of the conversation. Lower is better.",
      body + plot(70, 110, 710, 210, 30, 10, [(f"{int(n) // 1000}K tokens", [(get[n, "0"], "s2", "Read again"), (get[n, "64"], "s1", "From host memory")])
                                              for n in ("100384", "401311", "782484")], lambda v: f"{v:.1f}", "s"))
+
+rows = {(r["suite"], r["metric"]): r for r in csv.DictReader(open(ROOT / "results/nvreg-and-flare-ab.csv"))}
+ab = lambda suite, metric: (float(rows[suite, metric]["vllm_post_nvreg"]), float(rows[suite, metric]["flare_1214_ram"]))
+body = ('<rect class="s2" x="24" y="66" width="10" height="10" rx="2"/><text x="40" y="75">Chorus-64 (vLLM-Moet, post-NVreg)</text>'
+        '<rect class="s1" x="290" y="66" width="10" height="10" rx="2"/><text x="306" y="75">Hyperflare 1214-FLARE (RAM Engram)</text>')
+body += '<text class="p" x="58" y="108">Cold prompt wait (s, lower is better)</text>' + plot(
+    58, 130, 328, 220, 40, 10, [
+        (lbl, [(ab("needle_think_on", m)[0], "s2", "Chorus-64"), (ab("needle_think_on", m)[1], "s1", "Hyperflare")])
+        for lbl, m in (("64K", "ctx_64k_cold_ttft_s"), ("162K", "ctx_162k_cold_ttft_s"),
+                       ("512K", "ctx_512k_cold_ttft_s"), ("950K", "ctx_950k_cold_ttft_s"))
+    ], lambda v: f"{v:.1f}", "s", bw=20, gap=14)
+body += '<text class="p" x="458" y="108">Code speed (tok/s, t=1.0, higher is better)</text>' + plot(
+    458, 130, 328, 220, 5000, 1000, [
+        (lbl, [(ab(s, m)[0], "s2", "Chorus-64"), (ab(s, m)[1], "s1", "Hyperflare")])
+        for lbl, s, m in (("N=1 ON", "speed_think_on_t1", "n1_code_agg"),
+                          ("N=16 ON", "speed_think_on_t1", "n16_code_agg"),
+                          ("N=32 OFF", "speed_think_off_t1", "n32_code_agg"),
+                          ("N=64 OFF", "speed_think_off_t1", "n64_code_agg"))
+    ], lambda v: f"{int(v + .5):,}", "tok/s", bw=20, gap=16)
+save("hyperflare-ab.svg", 810, 395, "Chorus-64 vs Hyperflare on the same four cards",
+     "Post-PCIe-tuning 1:1 comparison on four RTX PRO 6000 GPUs. ON/OFF = thinking mode.", body)

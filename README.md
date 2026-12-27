@@ -9,8 +9,9 @@ It runs 64 streams per server instead of 8, and decides at every step how far ah
 well its recent guesses did. In our benchmark that gave up to 4,044 tokens per second from four cards. Prompts can be up to
 1M tokens long.
 
-We run it on one Supermicro AS-5126GS-TNRT with eight cards: two servers of four cards each, and one gateway that gives them a
-single address.
+We ran it on one Supermicro AS-5126GS-TNRT with eight cards: two servers of four cards each, and one gateway that gives them a
+single address. On 27 December 2026 we moved production on the same eight-card topology to NVIDIA Hyperflare (`1214-FLARE`, up to
+4,372 tokens/s at 64 streams and 92K tok/s cold prefill), while keeping Chorus-64 here for vLLM-Moet and custom weight checkpoints.
 
 **New, 27 December 2026:**
 - **Host-RAM KV offload (`KV_RAM=64`) now enables `VLLM_MOET_KV_SWAP_ASYNC=1` automatically:** pins all 4/4 TP ranks cleanly instead of falling back to unpinned synchronous DMA on 3 of 4 ranks. Measured on four cards: RAM-to-GPU load rose **10×** (`4.9 → 49.2 GB/s`), GPU-to-RAM store rose **6.2×** (`3.8 → 23.5 GB/s`), and returning a pushed-out 782K-token conversation dropped from **2.52 s to 1.85 s** (vs 26.1 s read anew). [More below](#old-conversations-stay-in-host-memory).
@@ -220,6 +221,8 @@ root ports via `setpci` (avoiding a BIOS visit), so `sudo flare doctor --gpus 0,
 With `flare doctor` passing 8/8, we tested NVIDIA Hyperflare `v0.7.11` serving [`local-inference-lab/DeepSeek-V4.1-Flash-1214-FLARE`](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-FLARE)
 (`gb202-tp4`, RAM Engram `188.8 GiB` + `64G` host prefix cache, `max_concurrency=64`, `mtp_draft_tokens=7`) head-to-head against
 post-tuning Chorus-64 on the exact same four cards (full raw numbers in [`results/nvreg-and-flare-ab.csv`](results/nvreg-and-flare-ab.csv)):
+
+![Chorus-64 (vLLM-Moet, post-NVreg) against Hyperflare (1214-FLARE, RAM Engram) on four RTX PRO 6000 cards: cold prompt wait and code throughput](assets/hyperflare-ab.svg)
 
 | Metric (4× RTX PRO 6000, one TP4 server) | Chorus-64 (`vLLM-Moet`, post-NVreg) | **Hyperflare `1214-FLARE` (RAM Engram)** | Change |
 |---|---:|---:|---|
