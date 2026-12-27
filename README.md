@@ -16,6 +16,7 @@ single address.
 - **Host-RAM KV offload (`KV_RAM=64`) now enables `VLLM_MOET_KV_SWAP_ASYNC=1` automatically:** pins all 4/4 TP ranks cleanly instead of falling back to unpinned synchronous DMA on 3 of 4 ranks. Measured on four cards: RAM-to-GPU load rose **10×** (`4.9 → 49.2 GB/s`), GPU-to-RAM store rose **6.2×** (`3.8 → 23.5 GB/s`), and returning a pushed-out 782K-token conversation dropped from **2.52 s to 1.85 s** (vs 26.1 s read anew). [More below](#old-conversations-stay-in-host-memory).
 - **Single-stream greedy code fixed (`docker/feedback.py` v2):** lone greedy requests now use the same acceptance-priced thresholds (`K=3 / 5 / 7`) instead of forcing `K=7`, lifting lone greedy code by **+18%** (`454 → 537` tok/s aggregate, `468 → 554` per stream).
 - **24-hour gateway stickiness & host sysctl:** `serve-8-cards.sh` uses `--forget-s 86400` when `KV_RAM != 0`; `kernel.numa_balancing = 0` and `vm.swappiness = 1` keep both NUMA sockets balanced.
+- **Host PCIe P2P / ACS tuning & moving to Hyperflare (`1214-FLARE`, `gb202-tp4`, RAM Engram):** enabling NVIDIA PCIe Relaxed Ordering, ReBAR, `ForceP2P`, and disabling PCIe ACS on the eight GPU root ports lifted Chorus-64's mixed 32K/128K prefill by **+4.5–5.0%** (`−16.9%` max ITL stall) and unlocked NVIDIA Hyperflare (`v0.7.11`) on the same eight cards. Head-to-head on four cards, Hyperflare delivered **2.4–2.9× faster cold prefill** (950K tokens in **11.3 s**, up to **92K tok/s**), **6.45× larger VRAM KV cache** (**22.97M** tokens per server), **+10–50% faster decode** with thinking on, **~2.3 min** cold startup, and **10× lower real-traffic median TTFT** (`801 ms → 79 ms`). We now run two Hyperflare servers in production behind the same sticky gateway, while keeping Chorus-64 here for vLLM-Moet and custom weight checkpoints. [Full comparison and recipe below](#host-pcie-tuning-and-moving-to-hyperflare).
 
 The adaptive draft width and the 64-stream tuning were created by **sero ([@0xSero](https://x.com/0xSero))**.
 
@@ -187,6 +188,109 @@ more than 8 requests on one server at the same time. It shows stability and spee
 - **Quality was not measured on this exact build.** The same engine without the adaptive width scored 196/200 on
   GSM8K in sero's test.
 
+## Host PCIe tuning and moving to Hyperflare
+
+On direct-attach dual-socket PCIe Gen5 hosts (like our Supermicro AS-5126GS-TNRT with AMD EPYC 9555), default Linux and NVIDIA
+driver settings leave PCIe Relaxed Ordering off, ReBAR off, and PCIe ACS redirection enabled on the eight GPU root ports.
+
+### 1. Host PCIe P2P, ACS, and GRUB settings
+
+We applied three persistent host changes in one reboot (following [`local-inference-lab/rtx6kpro`](https://github.com/local-inference-lab/rtx6kpro)):
+
+```ini
+# /etc/modprobe.d/nvidia-p2p-override.conf  (then run: sudo update-initramfs -u)
+options nvidia NVreg_EnablePCIERelaxedOrderingMode=1 NVreg_EnableResizableBar=1 NVreg_RegistryDwords="ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1"
+options nvidia_uvm uvm_disable_hmm=1
+```
+
+```sh
+# /etc/default/grub.d/95-pcie-perf.cfg  (alongside iommu=pt; then run: sudo update-grub)
+GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT pcie_aspm=off pcie_port_pm=off nvme_core.default_ps_max_latency_us=0"
+```
+
+And a small boot oneshot unit (`Before=nvidia-persistenced.service docker.service`) clears `ECAP_ACS+0x6.w=0000` on the eight GPU
+root ports via `setpci` (avoiding a BIOS visit), so `sudo flare doctor --gpus 0,1,2,3,4,5,6,7` reports **8/8 PASS**.
+
+**Effect on Chorus-64 (vLLM-Moet, same four cards before vs after reboot):**
+- Mixed cold prefill beside live decode: **32K `31.3K → 32.8K tok/s` (+5.0%)** with max ITL stall dropping **`283.5 → 235.6 ms` (−16.9%)**; **128K `32.9K → 34.4K tok/s` (+4.5%)**.
+- Concurrency: `N=8` prose `+1.7%` (95% CI `[+1.2%, +4.2%]`), `N=8` edit `+4.9%`, `N=32` greedy code `+2.0%` (`2,447 → 2,496 tok/s`); no regressions.
+
+### 2. Head-to-head on four cards: Chorus-64 (`vLLM-Moet`) vs Hyperflare (`1214-FLARE`)
+
+With `flare doctor` passing 8/8, we tested NVIDIA Hyperflare `v0.7.11` serving [`local-inference-lab/DeepSeek-V4.1-Flash-1214-FLARE`](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-FLARE)
+(`gb202-tp4`, RAM Engram `188.8 GiB` + `64G` host prefix cache, `max_concurrency=64`, `mtp_draft_tokens=7`) head-to-head against
+post-tuning Chorus-64 on the exact same four cards (full raw numbers in [`results/nvreg-and-flare-ab.csv`](results/nvreg-and-flare-ab.csv)):
+
+| Metric (4× RTX PRO 6000, one TP4 server) | Chorus-64 (`vLLM-Moet`, post-NVreg) | **Hyperflare `1214-FLARE` (RAM Engram)** | Change |
+|---|---:|---:|---|
+| Cold startup time | `~770 s` (~13 min) | **`134.8 s`** (~2.3 min) | **~5.7× faster** |
+| Resident GPU KV cache (VRAM) | `3,563,423` tok (`4.57 GiB`/GPU) | **`22,966,656` tok** (`19.23 GiB`/GPU, `76.9 GiB`) | **6.45× larger** (+`56 GiB` DRAM cache) |
+| Idle power per GPU | `~102 W` | **`~92 W`** | ~10 W lower/GPU |
+| **64K** cold / warm needle TTFT (`thinking=ON`) | `1.75 s` (`36.9K`) / `0.153 s` | **`0.74 s` (`86.7K`) / `0.040 s`** | **2.35×** cold / **3.8×** warm |
+| **162K** cold / warm needle TTFT (`thinking=ON`) | `4.34 s` (`37.5K`) / `0.399 s` | **`1.77 s` (`92.1K`) / `0.049 s`** | **2.46×** cold / **8.1×** warm |
+| **512K** cold / warm needle TTFT (`thinking=ON`) | `15.14 s` (`33.9K`) / `1.319 s` | **`5.79 s` (`88.7K`) / `0.079 s`** | **2.61×** cold / **16.7×** warm |
+| **950K (~1M)** cold needle TTFT (`thinking=ON`) | `33.19 s` (`28.7K`) | **`11.34 s` (`84.1K tok/s`)** | **2.93× faster** (4/4 needles exact) |
+| **`thinking=ON` (`xhigh`, `t=1.0`) `N=1` code** (agg / stream) | `461.3` / `476.7` tok/s | **`522.8` / `550.3` tok/s** | **+13.3% / +15.4%** |
+| **`thinking=ON` (`xhigh`, `t=1.0`) `N=1` prose** (agg / stream) | `264.2` / `269.4` tok/s | **`290.5` / `298.7` tok/s** | **+10.0% / +10.9%** |
+| **`thinking=ON` (`xhigh`, `t=1.0`) `N=4` code / prose** | `824.9` / `555.9` tok/s | **`918.0` / `737.9` tok/s** | **+11.3% / +32.7%** |
+| **`thinking=ON` (`xhigh`, `t=1.0`) `N=8` code / prose** | `1,209.1` / `827.5` tok/s | **`1,521.3` / `1,156.9` tok/s** | **+25.8% / +39.8%** |
+| **`thinking=ON` (`xhigh`, `t=1.0`) `N=16` code / prose** | `1,622.4` / `1,128.9` tok/s | **`2,295.8` / `1,689.3` tok/s** | **+41.5% / +49.6%** |
+| **`thinking=OFF` (`t=1.0`) `N=32` code / prose** | `2,413.8` / `1,571.5` tok/s | **`3,157.0` / `2,380.9` tok/s** | **+30.8% / +51.5%** |
+| **`thinking=OFF` (`t=1.0`) `N=64` code / prose** | `3,653.8` / `2,407.8` tok/s | **`4,372.3` / `3,287.3` tok/s** | **+19.7% / +36.5%** |
+| **Mixed 32K** prefill beside decode (`thinking=ON`) | `0.95 s`, dec `303`, p99 `237 ms` | **`0.54 s` (`59.7K`), dec `330`, p99 `135 ms`** | **1.76×** prefill, **−43%** ITL stall |
+| **Mixed 128K** prefill beside decode (`thinking=ON`) | `3.71 s`, dec `234`, p99 `243 ms` | **`1.86 s` (`69.2K`), dec `287`, p99 `179 ms`** | **2.00×** prefill, **+23%** dec, **−27%** stall |
+| API gate (`/v1/models`, `chat xhigh`, `tools`, `vision 1&4`, `/v1/responses` 1+2, `/v1/messages`) | **8/8 PASS** | **8/8 PASS** | Full gateway compatibility |
+
+### 3. First production traffic on all eight cards (two servers behind the same gateway)
+
+We cut over both four-card servers to Hyperflare with zero downtime (`45.93M` GPU KV tokens + `112 GiB` host DRAM prefix cache +
+`128` streams across the box; `~223 GiB` host RAM still available across the two sockets). Comparing the first 1.1 h of dual-server
+Hyperflare traffic (`1,049` answers, `109M` prompt tokens, `1.20M` generated tokens, `0` errors) against the 3.0 h of Chorus-64
+traffic earlier the same day (`1,782` answers, `474M` prompt tokens):
+
+| Real traffic (8 cards, sticky gateway) | Chorus-64 (`vLLM-Moet`, 3.0 h) | **Hyperflare `1214-FLARE` (1.1 h)** | Change |
+|---|---:|---:|---|
+| First token, median (`p50`) | `0.801 s` | **`0.079 s` (79 ms)** | **10.1× lower** |
+| First token, `p90` / `p99` | `1.881 s` / `7.133 s` | **`0.151 s` / `1.078 s`** | **12.5× / 6.6× lower** |
+| First token, max (cold giant prompt) | `28.41 s` (~680K) | **`11.61 s` (845K cold)** | **~2.5× lower** |
+| Output speed `p50` / `p90` / `p10` (`out ≥ 50`) | `441.8 / 640.3 / 274.5` tok/s | **`465.9 / 645.8 / 341.6` tok/s** | **+5.5% p50, +24.4% p10** |
+| Prefix cache hit share | `97.4 %` | `95.7 %` *(cold start)* | `0` DRAM restores (all fit in VRAM) |
+| GPU temperatures / wall power | `35–54 °C` | `33–60 °C`, avg `1,669 W` (peak `3,256 W`) | Quiet & cool |
+
+### 4. Running two Hyperflare servers on eight cards behind `gateway.py`
+
+Each server binds to one CPU socket (`NUMA 0` for GPUs `0–3`, `NUMA 1` for GPUs `4–7`) with `LimitMEMLOCK=infinity` and
+`LimitNOFILE=1048576` (and optional `IPAddressDeny=any` + `IPAddressAllow=localhost` for zero egress):
+
+```bash
+# Server A (GPUs 0-3, NUMA 0, port 8001) — repeat with CUDA_VISIBLE_DEVICES=4,5,6,7, --cpunodebind=1 --preferred=1, --port 8002
+CUDA_VISIBLE_DEVICES=0,1,2,3 CUDA_DEVICE_MAX_CONNECTIONS=32 \
+  numactl --cpunodebind=0 --preferred=0 \
+  flare run /srv/flare/1214-gb202/model.safetensors \
+    --deployment gb202-tp4 --gpus 0,1,2,3 \
+    --max-concurrency 64 --mtp-draft-tokens 7 --scheduler-policy balanced \
+    --embedding-table-storage ram --prefix-cache-memory 64G \
+    --served-model-name deepseek --no-advertise \
+    --host 127.0.0.1 --port 8001
+```
+
+Then run [`gateway.py`](gateway.py) unchanged in front of `127.0.0.1:8001` and `127.0.0.1:8002` with `--forget-s 86400`.
+When running under `systemd` at cold boot, order the unit `After=network.target pcie-disable-acs-gpus.service nvidia-persistenced.service nvidia-cdi-refresh.service`
+so `/dev/nvidia-uvm` and ACS-off are guaranteed before Flare starts (without waiting on `network-online.target`).
+
+### 5. Trade-offs: when to pick Chorus-64 vs Hyperflare
+
+- **Checkpoints / weights:** the prebuilt Hugging Face `1214-FLARE` core contains the **official** `DeepSeek-V4.1-Flash-1214`
+  weights (on a 20-prompt JailbreakBench sample: `18/20` harmful and `2/20` benign refused, vs `0/20` and `0/20` on our community
+  weight-edited checkpoint on Chorus-64). If you need custom or weight-edited safetensors without compiling your own Flare core,
+  stay on **Chorus-64 (`vLLM-Moet`)**.
+- **Sampling parameters:** the prebuilt `gb202-tp4` core is compiled with fixed `temperature = 1.0` and `top_p = 1.0`. Clients
+  sending `temperature = 0` do not get HTTP 400 — Hyperflare clamps them silently to `1.0` (`flare_sampling_parameter_clamped_total`).
+  If you require strict greedy decoding (`temperature = 0`), use **Chorus-64 (`vLLM-Moet`)**.
+- **Response layout note for gateways:** Hyperflare's `/v1/responses` `response.completed` event emits `"usage": {...}` *before*
+  the echoed `"tools": [...]` array; proxies that parse token counts from a fixed small tail buffer should capture `"usage"`
+  as chunks stream past when clients send hundreds of tools.
+
 ## Run it
 
 You need:
@@ -304,6 +408,7 @@ All numbers are in [`results/`](results).
 - **sero ([@0xSero](https://x.com/0xSero))**: the adaptive draft width, the 64-stream configuration and the sweeps behind it.
 - **[vLLM-Moet](https://github.com/kacper-daftcode/vLLM-Moet)** by kacper-daftcode: the engine, its RTX PRO 6000 kernels and the
   base image. Most of the speed comes from there, and so does the compact copy in host memory.
+- **[local-inference-lab](https://github.com/local-inference-lab)** (`rtx6kpro`, `DeepSeek-V4.1-Flash-1214-FLARE`) and **NVIDIA Hyperflare**: the host PCIe/ACS tuning notes and the compiled `gb202-tp4` Flare core we benchmarked and moved to.
 - **[vLLM](https://github.com/vllm-project/vllm)** and **DeepSeek**, for the server and the model.
 - **[vicitooo](https://github.com/vicitooo)** found two faults in the gateway and one in `serve-8-cards.sh` (pull request 1).
 
