@@ -85,7 +85,10 @@ def one(url, model, prompt, limit, out, i, *, temperature=0.0, thinking=False, p
 
 
 def mixed_tasks(n, k):
-    """Balanced code/prose mix across both the aggregate run and each of k servers."""
+    """Balanced code/prose mix across both the aggregate run and each server."""
+    if k == 1:   # paired for a 2-backend round-robin gateway so each backend gets both code and prose
+        paired = n - (n % 4)
+        return [("code", "prose")[(i // 2) % 2 if i < paired else (i - paired) % 2] for i in range(n)]
     return [("code", "prose")[((i // k) + (i % k)) % 2] for i in range(n)]
 
 

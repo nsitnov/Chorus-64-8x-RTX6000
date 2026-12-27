@@ -101,6 +101,13 @@ class Files(unittest.TestCase):
             self.assertEqual((r.returncode, Path(d, "called").exists()), (0, False))
         self.assertTrue("chorus-a" in a and ":8001:" in a and "chorus-b" in b and ":8002:" in b)
         self.assertTrue(gateway.startswith("python3 gateway.py --backends 127.0.0.1:8001,127.0.0.1:8002"))
+        self.assertNotIn("--forget-s", gateway)
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "config.json").write_text("{}")
+            env = {"PATH": os.environ["PATH"], "MODEL_DIR": d, "CACHE_DIR": d, "DRYRUN": "1", "KV_RAM": "64"}
+            r = subprocess.run(["bash", str(ROOT / "serve-8-cards.sh")], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("--forget-s 43200", r.stdout.splitlines()[2])
 
     def test_trap(self):
         loop = "if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }\n"
@@ -223,6 +230,7 @@ class StreamsBench(unittest.TestCase):
     def test_parse_args(self):
         a, urls, tasks, streams = S.parse_args(["--urls", "http://127.0.0.1:8001,http://127.0.0.1:8002", "--streams", "64,128", "--tasks", "mixed", "--sampled", "1", "--unique-prefix"])
         self.assertEqual((urls, tasks, streams, a.sampled, a.unique_prefix), (["http://127.0.0.1:8001", "http://127.0.0.1:8002"], ["mixed"], [64, 128], 1, True))
+        self.assertEqual(S.mixed_tasks(8, 1), ["code", "code", "prose", "prose", "code", "code", "prose", "prose"])
 
 
 if __name__ == "__main__":

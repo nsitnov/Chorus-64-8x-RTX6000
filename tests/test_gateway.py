@@ -126,6 +126,31 @@ class Gateway(unittest.TestCase):
         self.assertEqual(len({f(chat("q")), f(chat("q"), "other"), f(chat("r")), f(chat("q", system="t")), f({"prompt": "q"})}), 5)
         self.assertEqual([G.conversation(b, "k") for b in (b"{", b"[]", b"{}", b'{"messages": [1]}')], [None] * 4)
 
+    def test_bounded_encoding_matches_full_json_hash(self):
+        import hashlib
+        def ref(sys_val, first_val, who="k"):
+            parts = [json.dumps(x, sort_keys=True)[:16384] for x in (sys_val, first_val)]
+            return hashlib.sha256("\0".join([who, *parts]).encode()).hexdigest()
+        cases = [
+            ("s", "a" * 16382), ("s", "a" * 16383), ("s", "a" * 16384), ("s", "a" * 16385),
+            ("a" * 20000, "b" * 20000),
+            ("s", "line\n\"quote\"\\slash\t" * 2000),
+            ("s", "café naïve 🚀 " * 2000),
+            ("s", "x" * 200_000),
+        ]
+        for sv, fv in cases:
+            body = json.dumps(chat(fv, system=sv)).encode()
+            self.assertEqual(G.conversation(body, "k"), ref(sv, fv, "k"), len(fv))
+
+    def test_forget_s_configurable(self):
+        r = G.Router(["127.0.0.1:8001", "127.0.0.1:8002"], forget_s=0.05)
+        b0 = r.backends[0]
+        r.remember("t1", b0)
+        self.assertIs(r.order("t1")[0], b0)
+        time.sleep(0.08)
+        r.backends[0].running = 1   # expired: falls back to the freer backend
+        self.assertIs(r.order("t1")[0], r.backends[1])
+
 
 if __name__ == "__main__":
     unittest.main()

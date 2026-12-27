@@ -30,9 +30,9 @@ class Backend:
 
 
 class Router:
-    def __init__(self, addrs):
+    def __init__(self, addrs, forget_s=FORGET_S):
         self.backends = [Backend(a) for a in addrs]
-        self.known, self.lock, self.turn = collections.OrderedDict(), threading.Lock(), 0
+        self.known, self.lock, self.turn, self.forget_s = collections.OrderedDict(), threading.Lock(), 0, forget_s
 
     def order(self, talk):
         """The backends to try, best first."""
@@ -41,7 +41,7 @@ class Router:
             n = len(self.backends)
             out = sorted(self.backends, key=lambda b: (not b.up, b.running, (self.backends.index(b) + self.turn) % n))
             b, seen = self.known.get(talk, (None, 0))
-            if b and b.up and time.monotonic() - seen < FORGET_S:
+            if b and b.up and time.monotonic() - seen < self.forget_s:
                 out.remove(b)
                 out.insert(0, b)
             return out
@@ -102,7 +102,7 @@ def conversation(body, who):
             return {k: clean(v) for k, v in x.items() if k != "cache_control"}
         return [clean(v) for v in x] if isinstance(x, list) else x
 
-    parts = [json.dumps(clean(x), sort_keys=True)[:16384] for x in (system, first)]
+    parts = [json.dumps(x[:16384] if isinstance(x, str) else clean(x), sort_keys=True)[:16384] for x in (system, first)]
     return hashlib.sha256("\0".join([who or "", *parts]).encode()).hexdigest()
 
 
@@ -192,8 +192,11 @@ if __name__ == "__main__":
     p.add_argument("--backends", default="127.0.0.1:8001,127.0.0.1:8002")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--forget-s", type=int, default=FORGET_S, help="seconds to remember a conversation's backend (default 1800)")
     a = p.parse_args()
-    Handler.router = Router(a.backends.split(","))
+    if a.forget_s <= 0:
+        p.error("--forget-s must be positive")
+    Handler.router = Router(a.backends.split(","), forget_s=a.forget_s)
     threading.Thread(target=Handler.router.watch, daemon=True).start()
     print(f"gateway on http://{a.host}:{a.port} -> {a.backends}", flush=True)
     Server((a.host, a.port), Handler).serve_forever()
